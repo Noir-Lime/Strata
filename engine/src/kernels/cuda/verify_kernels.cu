@@ -16,6 +16,9 @@
 #include "strata/kernels/gfx_arch.hpp"   // #3264: the gfx12 test of the multi-block head ops
 #include "strata/kernels/pdl.hpp"
 
+#if !defined(__HIPCC__)
+#include <cuda_bf16.h>
+#endif
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -35,6 +38,25 @@ constexpr int S = 128;          // GDN state size
 static_assert(S == strata::core::kCompiledGeometry.ssm_state_size, "verify_kernels is compiled for core/geometry.hpp");
 constexpr int RG = 4;
 constexpr int RPG = S / RG;
+
+// Public descriptors may hold 128 groups; kernel parameters never exceed 64.
+#if STRATA_VERIFY_MAX_T > 64
+constexpr int kGdnKernelGroups = 64;
+struct GdnConvGroupsKernel { float* conv[64] = {}; int first[64] = {}; int ntok[64] = {}; int n = 0; };
+struct GdnGroupsKernel { float* state[64] = {}; const int32_t* keep[64] = {}; int first[64] = {}; int ntok[64] = {}; int n = 0; };
+struct GdnDeferredGroupsKernel { float* state[64] = {}; GdnDeferredHead* deferred[64] = {}; int first[64] = {}; int ntok[64] = {}; int n = 0; };
+struct GdnDeferredHalfGroupsKernel { uint16_t* state[64] = {}; GdnDeferredHead* deferred[64] = {}; int first[64] = {}; int ntok[64] = {}; int n = 0; };
+#else
+constexpr int kGdnKernelGroups = kVerifyMaxT;
+using GdnConvGroupsKernel = GdnConvGroups;
+using GdnGroupsKernel = GdnGroups;
+using GdnDeferredGroupsKernel = GdnDeferredGroups;
+using GdnDeferredHalfGroupsKernel = GdnDeferredHalfGroups;
+#endif
+static_assert(sizeof(GdnConvGroupsKernel) <= 2048 && sizeof(GdnGroupsKernel) <= 2048 &&
+              sizeof(GdnDeferredGroupsKernel) <= 2048 && sizeof(GdnDeferredHalfGroupsKernel) <= 2048,
+              "GDN kernel parameter budget");
+
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -78,6 +100,15 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_multi_kernel(float* hist, const
                                                               const float* __restrict__ w, float* __restrict__ h,
                                                               int C, int qk_heads, float eps, int t_begin, bool commit) {
     gdn_conv_l2_body(blockIdx.x, blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
+}
+
+__global__ void __launch_bounds__(S) gdn_conv_l2_groups_kernel(GdnConvGroupsKernel groups, const float* qkv,
+                                                               const float* w, float* h, int C, int qk_heads,
+                                                               float eps, bool commit) {
+    const int g = (int) blockIdx.y, t = (int) blockIdx.z;
+    if (t >= groups.ntok[g]) return;
+    const size_t off = (size_t) groups.first[g] * C;
+    gdn_conv_l2_body(blockIdx.x, t, groups.conv[g], qkv + off, w, h + off, C, qk_heads, eps, 0, commit);
 }
 
 __global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int C,
@@ -208,6 +239,17 @@ __global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* __restric
                                                           const float* __restrict__ ssm_a, float* __restrict__ gate,
                                                           float* __restrict__ beta, int n, int h_v, int T, int fast) {
     gdn_ab_body<MAX_T, EXACT_T>(blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, n, h_v, T, fast);
+}
+
+// Wider batches: split token rows across CTAs while retaining each row's exact dot order.
+__global__ void __launch_bounds__(64) gdn_ab_tiled_kernel(const float* x, const uint16_t* wa, const uint16_t* wb,
+                                                          const float* dt, const float* ssm_a, float* gate, float* beta,
+                                                          int n, int h_v, int T, int fast) {
+    const int first = (int) blockIdx.y * kVerifyNarrowT;
+    const int count = min(kVerifyNarrowT, T - first);
+    gdn_ab_body<kVerifyNarrowT, false>(blockIdx.x, x + (size_t) first * n, wa, wb, dt, ssm_a,
+                                      gate + (size_t) first * h_v, beta + (size_t) first * h_v,
+                                      n, h_v, count, fast);
 }
 
 // 143-amdk (STRATA_FUSE_CONVAB): the conv + L2 norm and the a/b projections in ONE launch.  They read different inputs (the qkv
@@ -353,7 +395,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
                                                                      const float* __restrict__ gamma, float eps,
                                                                      float* __restrict__ y, int h_k, int h_v, int T,
                                                                      const int32_t* __restrict__ n_keep, int t_out_begin,
-                                                                     GdnQ81* __restrict__ xq, GdnGroups grp = {}) {
+                                                                     GdnQ81* __restrict__ xq, GdnGroupsKernel grp = {}) {
     if (grp.n > 0) {   // group blockIdx.y - its slot's state and its rows of the window's buffers
         const int gi = blockIdx.y, f = grp.first[gi];
         state = grp.state[gi];
@@ -442,6 +484,242 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
     }
 }
+
+// Deferred recurrence is an experimental rank-one expansion: it preserves FP32 storage but changes rounding.
+// Each CTA owns one (slot, head), including its counter. No host-side phase decision enters graph capture.
+#if defined(__HIPCC__)
+__global__ __launch_bounds__(S * RG)
+#else
+__global__ __maxnreg__(96)
+#endif
+void gdn_deferred_kernel(GdnDeferredGroupsKernel grp, const float* h, int C,
+        const float* gate, const float* beta, const float* z, const float* gamma, float eps, float* y, int hk, int hv) {
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 13
+    asm volatile (".pragma \"enable_smem_spilling\";");
+#endif
+    __shared__ float pk[kGdnDeferredR - 1][S], pd[kGdnDeferredR - 1][S], pg[kGdnDeferredR - 1];
+    __shared__ float curk[S], curq[S], dotk[kGdnDeferredR - 1], dotq[kGdnDeferredR - 1];
+    __shared__ float suffix[kGdnDeferredR - 1], product_shared;
+    __shared__ float rk[RG][S], ro[RG][S], wk[4], wq[4], wsum[4];
+    const int col = threadIdx.x, rg = threadIdx.y, tid = rg * S + col;
+    const int gi = blockIdx.y, head = blockIdx.x, row = grp.first[gi], qk = S * hk;
+    GdnDeferredHead* d = grp.deferred[gi] + head;
+    const int cnt = d->count;
+    if (cnt < 0 || cnt >= kGdnDeferredR) return;
+    const float* ht = h + (size_t) row * C;
+    const int qh = STRATA_GDN_QH(head, hk, hv);
+    if (rg == 0) { curq[col] = ht[qh * S + col]; curk[col] = ht[qk + qh * S + col]; }
+    for (int idx = tid; idx < cnt * S; idx += S * RG) {
+        const int j = idx / S, c = idx % S;
+        pk[j][c] = d->k[j][c]; pd[j][c] = d->delta[j][c];
+    }
+    if (tid < cnt) pg[tid] = d->g[tid];
+    __syncthreads();
+    for (int j = 0; j < cnt; ++j) {
+        if (rg == 0) {
+            float a = pk[j][col] * curk[col], b = pk[j][col] * curq[col];
+            for (int o = 16; o; o >>= 1) { a += __shfl_xor_sync(0xffffffffu, a, o); b += __shfl_xor_sync(0xffffffffu, b, o); }
+            if ((col & 31) == 0) { wk[col >> 5] = a; wq[col >> 5] = b; }
+        }
+        __syncthreads();
+        if (tid == 0) { dotk[j] = ((wk[0] + wk[1]) + wk[2]) + wk[3]; dotq[j] = ((wq[0] + wq[1]) + wq[2]) + wq[3]; }
+        __syncthreads();
+    }
+    float s[RPG], kv0 = 0.0f, o0 = 0.0f;
+    float* base = grp.state[gi] + ((size_t)(rg * RPG) * hv + head) * S + col;
+    const size_t stride = (size_t)hv * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) {
+        s[r] = __ldg(&base[r * stride]);
+        kv0 = fmaf(s[r], curk[rg * RPG + r], kv0);
+        o0 = fmaf(s[r], curq[rg * RPG + r], o0);
+    }
+    rk[rg][col] = kv0; ro[rg][col] = o0;
+    __syncthreads();
+    if (tid == 0) {
+        float p = 1.0f;
+        for (int j = cnt - 1; j >= 0; --j) { suffix[j] = p; p *= pg[j]; }
+        product_shared = p;
+    }
+    __syncthreads();
+    const float product = product_shared;
+    float kv = product * (((rk[0][col] + rk[1][col]) + rk[2][col]) + rk[3][col]);
+    float out = product * (((ro[0][col] + ro[1][col]) + ro[2][col]) + ro[3][col]);
+    for (int j = 0; j < cnt; ++j) { kv = fmaf(suffix[j] * dotk[j], pd[j][col], kv); out = fmaf(suffix[j] * dotq[j], pd[j][col], out); }
+    const float g = __expf(gate[(size_t)row * hv + head]);
+    const float delta = (ht[2 * qk + head * S + col] - g * kv) * beta[(size_t)row * hv + head];
+    if (rg == 0) {
+        float kq = curk[col] * curq[col];
+        for (int o = 16; o; o >>= 1) kq += __shfl_xor_sync(0xffffffffu, kq, o);
+        if ((col & 31) == 0) wk[col >> 5] = kq;
+    }
+    __syncthreads();
+    const float kq = ((wk[0] + wk[1]) + wk[2]) + wk[3];
+    float oc = fmaf(kq, delta, g * out) * rsqrtf((float)S);
+    float ss = rg == 0 ? oc * oc : 0.0f;
+    for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    if (rg == 0 && (col & 31) == 0) wsum[col >> 5] = ss;
+    __syncthreads();
+    if (rg == 0) {
+        const float scale = rsqrtf((wsum[0] + wsum[1] + wsum[2] + wsum[3]) / (float)S + eps);
+        const float zz = z[(size_t)row * S * hv + head * S + col];
+        y[(size_t)row * S * hv + head * S + col] = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
+    }
+    if (cnt + 1 < kGdnDeferredR) {
+        if (rg == 0) { d->k[cnt][col] = curk[col]; d->delta[cnt][col] = delta; if (col == 0) d->g[cnt] = g; }
+        __syncthreads();
+        if (tid == 0) d->count = cnt + 1;
+    } else {
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            float v = g * product * s[r];
+            for (int j = 0; j < cnt; ++j) v = fmaf((g * suffix[j]) * pk[j][rg * RPG + r], pd[j][col], v);
+            base[r * stride] = fmaf(curk[rg * RPG + r], delta, v);
+        }
+        __syncthreads();
+        if (tid == 0) d->count = 0;
+    }
+}
+
+__global__ void __launch_bounds__(S * RG) gdn_deferred_flush_kernel(float* state, GdnDeferredHead* records, int hv) {
+    __shared__ float pk[kGdnDeferredR - 1][S], pd[kGdnDeferredR - 1][S], pg[kGdnDeferredR - 1];
+    const int col = threadIdx.x, rg = threadIdx.y, tid = rg * S + col, head = blockIdx.x;
+    GdnDeferredHead* d = records + head;
+    const int cnt = d->count;
+    if (cnt <= 0 || cnt >= kGdnDeferredR) return;
+    for (int i = tid; i < cnt * S; i += S * RG) { pk[i / S][i % S] = d->k[i / S][i % S]; pd[i / S][i % S] = d->delta[i / S][i % S]; }
+    if (tid < cnt) pg[tid] = d->g[tid];
+    __syncthreads();
+    float* base = state + ((size_t)(rg * RPG) * hv + head) * S + col;
+    const size_t stride = (size_t)hv * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) {
+        float v = base[r * stride];
+        for (int j = 0; j < cnt; ++j) v = fmaf(pg[j], v, pk[j][rg * RPG + r] * pd[j][col]);
+        base[r * stride] = v;
+    }
+    __syncthreads();
+    if (tid == 0) d->count = 0;
+}
+
+#if !defined(__HIPCC__)
+__device__ __forceinline__ float half_to_float(__half x) { return __half2float(x); }
+__device__ __forceinline__ float half_to_float(__nv_bfloat16 x) { return __bfloat162float(x); }
+template <typename H> __device__ __forceinline__ H float_to_half(float x);
+template <> __device__ __forceinline__ __half float_to_half<__half>(float x) { return __float2half_rn(x); }
+template <> __device__ __forceinline__ __nv_bfloat16 float_to_half<__nv_bfloat16>(float x) { return __float2bfloat16(x); }
+template <typename H>
+__global__ __maxnreg__(128)
+void gdn_deferred_half_kernel(GdnDeferredHalfGroupsKernel grp, const float* h, int C,
+        const float* gate, const float* beta, const float* z, const float* gamma, float eps, float* y, int hk, int hv) {
+    __shared__ float pk[kGdnDeferredR - 1][S], pd[kGdnDeferredR - 1][S], pg[kGdnDeferredR - 1];
+    __shared__ float curk[S], curq[S], dotk[kGdnDeferredR - 1], dotq[kGdnDeferredR - 1];
+    __shared__ float suffix[kGdnDeferredR - 1], product_shared;
+    __shared__ float rk[RG][S], ro[RG][S], wk[4], wq[4], wsum[4];
+    const int col = threadIdx.x, rg = threadIdx.y, tid = rg * S + col;
+    const int gi = blockIdx.y, head = blockIdx.x, row = grp.first[gi], qk = S * hk;
+    GdnDeferredHead* d = grp.deferred[gi] + head;
+    const int cnt = d->count;
+    if (cnt < 0 || cnt >= kGdnDeferredR) return;
+    const float* ht = h + (size_t) row * C;
+    const int qh = STRATA_GDN_QH(head, hk, hv);
+    if (rg == 0) { curq[col] = ht[qh * S + col]; curk[col] = ht[qk + qh * S + col]; }
+    for (int idx = tid; idx < cnt * S; idx += S * RG) {
+        const int j = idx / S, c = idx % S;
+        pk[j][c] = d->k[j][c]; pd[j][c] = d->delta[j][c];
+    }
+    if (tid < cnt) pg[tid] = d->g[tid];
+    __syncthreads();
+    for (int j = 0; j < cnt; ++j) {
+        if (rg == 0) {
+            float a = pk[j][col] * curk[col], b = pk[j][col] * curq[col];
+            for (int o = 16; o; o >>= 1) { a += __shfl_xor_sync(0xffffffffu, a, o); b += __shfl_xor_sync(0xffffffffu, b, o); }
+            if ((col & 31) == 0) { wk[col >> 5] = a; wq[col >> 5] = b; }
+        }
+        __syncthreads();
+        if (tid == 0) { dotk[j] = ((wk[0] + wk[1]) + wk[2]) + wk[3]; dotq[j] = ((wq[0] + wq[1]) + wq[2]) + wq[3]; }
+        __syncthreads();
+    }
+    float kv0 = 0.0f, o0 = 0.0f;
+    H* base = reinterpret_cast<H*>(grp.state[gi]) + ((size_t)(rg * RPG) * hv + head) * S + col;
+    const size_t stride = (size_t)hv * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) {
+        const float s = half_to_float(base[r * stride]);
+        kv0 = fmaf(s, curk[rg * RPG + r], kv0);
+        o0 = fmaf(s, curq[rg * RPG + r], o0);
+    }
+    rk[rg][col] = kv0; ro[rg][col] = o0;
+    __syncthreads();
+    if (tid == 0) {
+        float p = 1.0f;
+        for (int j = cnt - 1; j >= 0; --j) { suffix[j] = p; p *= pg[j]; }
+        product_shared = p;
+    }
+    __syncthreads();
+    const float product = product_shared;
+    float kv = product * (((rk[0][col] + rk[1][col]) + rk[2][col]) + rk[3][col]);
+    float out = product * (((ro[0][col] + ro[1][col]) + ro[2][col]) + ro[3][col]);
+    for (int j = 0; j < cnt; ++j) { kv = fmaf(suffix[j] * dotk[j], pd[j][col], kv); out = fmaf(suffix[j] * dotq[j], pd[j][col], out); }
+    const float g = __expf(gate[(size_t)row * hv + head]);
+    const float delta = (ht[2 * qk + head * S + col] - g * kv) * beta[(size_t)row * hv + head];
+    if (rg == 0) {
+        float kq = curk[col] * curq[col];
+        for (int o = 16; o; o >>= 1) kq += __shfl_xor_sync(0xffffffffu, kq, o);
+        if ((col & 31) == 0) wk[col >> 5] = kq;
+    }
+    __syncthreads();
+    const float kq = ((wk[0] + wk[1]) + wk[2]) + wk[3];
+    float oc = fmaf(kq, delta, g * out) * rsqrtf((float)S);
+    float ss = rg == 0 ? oc * oc : 0.0f;
+    for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    if (rg == 0 && (col & 31) == 0) wsum[col >> 5] = ss;
+    __syncthreads();
+    if (rg == 0) {
+        const float scale = rsqrtf((wsum[0] + wsum[1] + wsum[2] + wsum[3]) / (float)S + eps);
+        const float zz = z[(size_t)row * S * hv + head * S + col];
+        y[(size_t)row * S * hv + head * S + col] = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
+    }
+    if (cnt + 1 < kGdnDeferredR) {
+        if (rg == 0) { d->k[cnt][col] = curk[col]; d->delta[cnt][col] = delta; if (col == 0) d->g[cnt] = g; }
+        __syncthreads();
+        if (tid == 0) d->count = cnt + 1;
+    } else {
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            // Reload only on the eighth step to avoid keeping 32 state values live per thread.
+            float v = g * product * half_to_float(base[r * stride]);
+            for (int j = 0; j < cnt; ++j) v = fmaf((g * suffix[j]) * pk[j][rg * RPG + r], pd[j][col], v);
+            base[r * stride] = float_to_half<H>(fmaf(curk[rg * RPG + r], delta, v));
+        }
+        __syncthreads();
+        if (tid == 0) d->count = 0;
+    }
+}
+
+template <typename H>
+__global__ void __launch_bounds__(S * RG) gdn_deferred_half_flush_kernel(H* state, GdnDeferredHead* records, int hv) {
+    __shared__ float pk[kGdnDeferredR - 1][S], pd[kGdnDeferredR - 1][S], pg[kGdnDeferredR - 1];
+    const int col = threadIdx.x, rg = threadIdx.y, tid = rg * S + col, head = blockIdx.x;
+    GdnDeferredHead* d = records + head;
+    const int cnt = d->count;
+    if (cnt <= 0 || cnt >= kGdnDeferredR) return;
+    for (int i = tid; i < cnt * S; i += S * RG) { pk[i / S][i % S] = d->k[i / S][i % S]; pd[i / S][i % S] = d->delta[i / S][i % S]; }
+    if (tid < cnt) pg[tid] = d->g[tid];
+    __syncthreads();
+    H* base = state + ((size_t)(rg * RPG) * hv + head) * S + col;
+    const size_t stride = (size_t)hv * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) {
+        float v = half_to_float(base[r * stride]);
+        for (int j = 0; j < cnt; ++j) v = fmaf(pg[j], v, pk[j][rg * RPG + r] * pd[j][col]);
+        base[r * stride] = float_to_half<H>(v);
+    }
+    __syncthreads();
+    if (tid == 0) d->count = 0;
+}
+
+#endif  // !__HIPCC__
 
 // S25 (STRATA_GDN_SPLIT=1): the same recurrence with each head's 128 state columns over 4 blocks of 32 columns
 // (128 threads: the same (column, row group) threads, each with the same 32 state rows), so 4x the blocks of
@@ -1224,6 +1502,38 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
     check("gdn_conv_l2_multi");
 }
 
+void gdn_conv_l2_groups(const GdnConvGroups& groups, const float* qkv, const float* conv_w, float* h,
+                        int channels, int qk_heads, float eps, bool commit, void* stream) {
+    if (groups.n < 1 || groups.n > kVerifyMaxT || !qkv || !conv_w || !h || channels <= 0 || channels % S != 0) {
+        std::fprintf(stderr, "gdn_conv_l2_groups: invalid arguments\n");
+        std::exit(1);
+    }
+    int max_tok = 0;
+    for (int i = 0; i < groups.n; ++i) {
+        if (!groups.conv[i] || groups.first[i] < 0 || groups.ntok[i] < 1 ||
+            groups.first[i] + groups.ntok[i] > kVerifyMaxT || (commit && groups.ntok[i] != 1)) {
+            std::fprintf(stderr, "gdn_conv_l2_groups: invalid group %d\n", i);
+            std::exit(1);
+        }
+        if (groups.ntok[i] > max_tok) max_tok = groups.ntok[i];
+    }
+#if STRATA_VERIFY_MAX_T > 64
+    for (int base = 0; base < groups.n; base += kGdnKernelGroups) {
+        GdnConvGroupsKernel chunk{};
+        chunk.n = std::min(kGdnKernelGroups, groups.n - base);
+        for (int i = 0; i < chunk.n; ++i) {
+            chunk.conv[i] = groups.conv[base+i]; chunk.first[i] = groups.first[base+i]; chunk.ntok[i] = groups.ntok[base+i];
+        }
+        gdn_conv_l2_groups_kernel<<<dim3((unsigned)(channels / S), (unsigned)chunk.n, (unsigned)max_tok), S, 0, (cudaStream_t)stream>>>(chunk, qkv, conv_w, h, channels, qk_heads, eps, commit);
+        check("gdn_conv_l2_groups");
+    }
+#else
+    gdn_conv_l2_groups_kernel<<<dim3((unsigned) (channels / S), (unsigned) groups.n, (unsigned) max_tok), S, 0,
+                                (cudaStream_t) stream>>>(groups, qkv, conv_w, h, channels, qk_heads, eps, commit);
+#endif
+    check("gdn_conv_l2_groups");
+}
+
 void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
                        float eps, int n_tok, int t_begin, bool commit, const float* x, const uint16_t* w_alpha,
                        const uint16_t* w_beta, const float* dt, const float* ssm_a, float* gate, float* beta, int n_embd,
@@ -1308,6 +1618,13 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
     }
     const unsigned blocks = (unsigned) ((2 * h_v + 1) / 2);
     cudaStream_t st = (cudaStream_t) stream;
+    static const bool tiled = [] { const char* v = std::getenv("STRATA_GDN_AB_TILED"); return v && v[0] == '1' && v[1] == '\0'; }();
+    if (tiled && n_tok > kVerifyNarrowT) {
+        const dim3 grid(blocks, (n_tok + kVerifyNarrowT - 1) / kVerifyNarrowT);
+        gdn_ab_tiled_kernel<<<grid, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast());
+        check("gdn_ab_tiled");
+        return;
+    }
     switch (n_tok) {
         case 1: gdn_ab_multi_kernel<1, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
         case 2: gdn_ab_multi_kernel<2, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
@@ -1321,10 +1638,102 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
     check("gdn_ab_multi");
 }
 
+void gdn_step_norm_groups_deferred(const GdnDeferredGroups& groups, const float* h, int C, const float* gate,
+        const float* beta, const float* z, const float* gamma, float eps, float* y, int hk, int hv, void* stream) {
+    if (groups.n < 1 || groups.n > kVerifyMaxT || !h || !gate || !beta || !z || !gamma || !y || hk <= 0 || hv <= 0 || hv % hk || C < S * (2 * hk + hv)) {
+        std::fprintf(stderr, "gdn_step_norm_groups_deferred: invalid arguments\n"); std::abort();
+    }
+    for (int i = 0; i < groups.n; ++i) {
+        if (!groups.state[i] || !groups.deferred[i] || groups.ntok[i] != 1 || groups.first[i] < 0 || groups.first[i] >= kVerifyMaxT) {
+            std::fprintf(stderr, "gdn_step_norm_groups_deferred: invalid group %d\n", i); std::abort();
+        }
+    }
+#if STRATA_VERIFY_MAX_T > 64
+    for (int base = 0; base < groups.n; base += kGdnKernelGroups) {
+        GdnDeferredGroupsKernel chunk{}; chunk.n = std::min(kGdnKernelGroups, groups.n - base);
+        for (int i = 0; i < chunk.n; ++i) {
+            chunk.state[i] = groups.state[base+i]; chunk.deferred[i] = groups.deferred[base+i];
+            chunk.first[i] = groups.first[base+i]; chunk.ntok[i] = groups.ntok[base+i];
+        }
+        gdn_deferred_kernel<<<dim3((unsigned)hv, (unsigned)chunk.n), dim3(S, RG), 0, (cudaStream_t)stream>>>(chunk, h, C, gate, beta, z, gamma, eps, y, hk, hv);
+        check("gdn_step_norm_groups_deferred");
+    }
+#else
+    gdn_deferred_kernel<<<dim3((unsigned)hv, (unsigned)groups.n), dim3(S, RG), 0, (cudaStream_t)stream>>>(groups, h, C, gate, beta, z, gamma, eps, y, hk, hv);
+#endif
+    check("gdn_step_norm_groups_deferred");
+}
+
+void gdn_deferred_flush(float* state, GdnDeferredHead* deferred, int hv, void* stream) {
+    if (!state || !deferred || hv <= 0) { std::fprintf(stderr, "gdn_deferred_flush: invalid arguments\n"); std::abort(); }
+    gdn_deferred_flush_kernel<<<hv, dim3(S, RG), 0, (cudaStream_t)stream>>>(state, deferred, hv);
+    check("gdn_deferred_flush");
+}
+
+#if !defined(__HIPCC__)
+template <typename H>
+void gdn_half_step(const GdnDeferredHalfGroups& groups, const float* h, int C, const float* gate,
+        const float* beta, const float* z, const float* gamma, float eps, float* y, int hk, int hv, void* stream) {
+    if (groups.n < 1 || groups.n > kVerifyMaxT || !h || !gate || !beta || !z || !gamma || !y || hk <= 0 || hv <= 0 || hv % hk || C < S * (2 * hk + hv)) {
+        std::fprintf(stderr, "gdn_half_step: invalid arguments\n"); std::abort();
+    }
+    for (int i = 0; i < groups.n; ++i) {
+        if (!groups.state[i] || !groups.deferred[i] || groups.ntok[i] != 1 || groups.first[i] < 0 || groups.first[i] >= kVerifyMaxT) {
+            std::fprintf(stderr, "gdn_half_step: invalid group %d\n", i); std::abort();
+        }
+    }
+#if STRATA_VERIFY_MAX_T > 64
+    for (int base = 0; base < groups.n; base += kGdnKernelGroups) {
+        GdnDeferredHalfGroupsKernel chunk{}; chunk.n = std::min(kGdnKernelGroups, groups.n - base);
+        for (int i = 0; i < chunk.n; ++i) {
+            chunk.state[i] = groups.state[base+i]; chunk.deferred[i] = groups.deferred[base+i];
+            chunk.first[i] = groups.first[base+i]; chunk.ntok[i] = groups.ntok[base+i];
+        }
+        gdn_deferred_half_kernel<H><<<dim3((unsigned)hv, (unsigned)chunk.n), dim3(S, RG), 0, (cudaStream_t)stream>>>(chunk, h, C, gate, beta, z, gamma, eps, y, hk, hv);
+        check("gdn_half_step");
+    }
+#else
+    gdn_deferred_half_kernel<H><<<dim3((unsigned)hv, (unsigned)groups.n), dim3(S, RG), 0, (cudaStream_t)stream>>>(groups, h, C, gate, beta, z, gamma, eps, y, hk, hv);
+#endif
+    check("gdn_half_step");
+}
+template <typename H>
+void gdn_half_flush(uint16_t* state, GdnDeferredHead* deferred, int hv, void* stream) {
+    if (!state || !deferred || hv <= 0) { std::fprintf(stderr, "gdn_half_flush: invalid arguments\n"); std::abort(); }
+    gdn_deferred_half_flush_kernel<H><<<hv, dim3(S, RG), 0, (cudaStream_t)stream>>>(reinterpret_cast<H*>(state), deferred, hv);
+    check("gdn_half_flush");
+}
+#define GDN_HALF_WRAPPERS(suffix, type) \
+void gdn_step_norm_groups_deferred_##suffix(const GdnDeferredHalfGroups& g, const float* h, int C, const float* gate, const float* beta, const float* z, const float* gamma, float eps, float* y, int hk, int hv, void* stream) { gdn_half_step<type>(g,h,C,gate,beta,z,gamma,eps,y,hk,hv,stream); } \
+void gdn_deferred_flush_##suffix(uint16_t* state, GdnDeferredHead* d, int hv, void* stream) { gdn_half_flush<type>(state,d,hv,stream); }
+GDN_HALF_WRAPPERS(f16, __half)
+GDN_HALF_WRAPPERS(bf16, __nv_bfloat16)
+#undef GDN_HALF_WRAPPERS
+__global__ void gdn_f32_to_f16_kernel(const float* src, __half* dst, size_t n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __float2half_rn(src[i]);
+}
+__global__ void gdn_f16_to_f32_kernel(const __half* src, float* dst, size_t n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __half2float(src[i]);
+}
+void gdn_f32_to_f16(const float* src, uint16_t* dst, size_t n, void* stream) {
+    if (!n) return;
+    gdn_f32_to_f16_kernel<<<(n + 255) / 256, 256, 0, (cudaStream_t)stream>>>(src, reinterpret_cast<__half*>(dst), n);
+    check("gdn_f32_to_f16");
+}
+void gdn_f16_to_f32(const uint16_t* src, float* dst, size_t n, void* stream) {
+    if (!n) return;
+    gdn_f16_to_f32_kernel<<<(n + 255) / 256, 256, 0, (cudaStream_t)stream>>>(reinterpret_cast<const __half*>(src), dst, n);
+    check("gdn_f16_to_f32");
+}
+#endif
+
+
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
                           const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
                           void* stream) {
-    if (groups.n < 1 || groups.n > 8 || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k) {
+    if (groups.n < 1 || groups.n > kVerifyMaxT || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k) {
         std::fprintf(stderr, "gdn_step_norm_groups: invalid arguments\n");
         std::exit(1);
     }
@@ -1333,6 +1742,21 @@ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_chan
             std::fprintf(stderr, "gdn_step_norm_groups: invalid group %d\n", i);
             std::exit(1);
         }
+#if STRATA_VERIFY_MAX_T > 64
+    for (int base = 0; base < groups.n; base += kGdnKernelGroups) {
+        GdnGroupsKernel chunk{}; chunk.n = std::min(kGdnKernelGroups, groups.n - base);
+        for (int i = 0; i < chunk.n; ++i) {
+            chunk.state[i] = groups.state[base+i]; chunk.keep[i] = groups.keep[base+i];
+            chunk.first[i] = groups.first[base+i]; chunk.ntok[i] = groups.ntok[base+i];
+        }
+        const dim3 grid((unsigned)h_v, (unsigned)chunk.n), block(S, RG);
+        if (commit) gdn_step_norm_multi_kernel<false, false><<<grid, block, 0, (cudaStream_t)stream>>>(
+            nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, 0, nullptr, chunk);
+        else gdn_step_norm_multi_kernel<true, false><<<grid, block, 0, (cudaStream_t)stream>>>(
+            nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, 0, nullptr, chunk);
+        check("gdn_step_norm_groups");
+    }
+#else
     const dim3 g1((unsigned) h_v, (unsigned) groups.n), b1(S, RG);
     // the kernel gdn_step_norm_multi picks for these calls: a window's rows (all outputs, no keep) or a commit of
     // one-row groups (keep, t_out_begin 0)
@@ -1343,6 +1767,7 @@ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_chan
         gdn_step_norm_multi_kernel<true, false><<<g1, b1, 0, (cudaStream_t) stream>>>(
             nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, 0, nullptr, groups);
     check("gdn_step_norm_groups");
+#endif
 }
 
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
@@ -1359,11 +1784,16 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     }
     // S26: the split runs where it is faster (gfx1151 harness, h_v 48: the commit 8-19% per call; a window of 2+ rows
     // 3-13%; one row: no gain, the old kernel stays) - bitwise equal in every case
-    if (split && (t_out_begin >= n_tok || n_tok - t_out_begin >= 2)) {
+    // Above 64 rows use the ordinary recurrence rather than instantiate larger per-thread prefetch arrays.
+    if (split
+#if STRATA_VERIFY_MAX_T > 64
+        && n_tok <= 64
+#endif
+        && (t_out_begin >= n_tok || n_tok - t_out_begin >= 2)) {
         const dim3 grid((unsigned) h_v, S / GS_COLS), block(GS_COLS, RG);
         if (t_out_begin >= n_tok) {   // no outputs (the commit): the state only
             if (n_tok > kVerifyNarrowT)
-                gdn_state_replay_kernel<kVerifyMaxT><<<grid, block, 0, (cudaStream_t) stream>>>(
+                gdn_state_replay_kernel<(kVerifyMaxT > 64 ? 64 : kVerifyMaxT)><<<grid, block, 0, (cudaStream_t) stream>>>(
                     state, h, conv_channels, gate, beta, h_k, h_v, n_tok, n_keep);
             else
                 gdn_state_replay_kernel<kVerifyNarrowT><<<grid, block, 0, (cudaStream_t) stream>>>(
@@ -1517,10 +1947,96 @@ namespace {
 constexpr int kResidentPlanNarrow = 128;
 constexpr int kResidentPlanMax = kVerifyMaxT > kVerifyNarrowT ? 256 : kResidentPlanNarrow;
 static_assert(kVerifyNarrowT * 10 <= kResidentPlanNarrow, "resident_plan: one thread per entry");
-static_assert(kVerifyMaxT * 10 <= kResidentPlanMax, "resident_plan: one thread per entry");
+constexpr int kResidentPlanWide = kVerifyMaxT > 64 ? 2048 : kResidentPlanMax;
+static_assert(kVerifyMaxT * 10 <= kResidentPlanWide, "resident_plan: entries exceed wide capacity");
 // the parallel scan keeps one partial sum per warp in s_wsum[NT / 32] and packs (entries << 16 | groups) in an int
 static_assert(kResidentPlanMax <= 256 && kResidentPlanMax % 32 == 0, "resident_plan: at most 8 warps");
 static_assert(kResidentPlanMax < 32768, "resident_plan: the packed entry count must stay below 2^15");
+#if !defined(__HIPCC__)
+// Expert-indexed plan, preserving row order within each expert. The 40-word mask
+// covers 1280 entries and keeps total static shared memory below 48 KiB.
+template <bool Partial>
+__global__ void __launch_bounds__(256) resident_plan_indexed_kernel(
+        const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
+        int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
+        long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
+        uint32_t ring, volatile uint32_t* plan_err, int mode) {
+    __shared__ uint32_t mask[256][40];
+    __shared__ int first[256], count[256], offset[256], bad;
+    const int tid = threadIdx.x;
+    for (int i = tid; i < 256 * 40; i += 256) mask[i / 40][i % 40] = 0;
+    first[tid] = 0x7fffffff;
+    if (tid == 0) bad = 0;
+    __syncthreads();
+    for (int i = tid; i < n; i += 256) {
+        const int e = ids[i];
+        const int slot = e >= 0 && e < n_expert ? res[e] : -1;
+        if (slot >= 0) {
+            atomicMin(&first[e], i);
+            atomicOr(&mask[e][i >> 5], 1u << (i & 31));
+        } else if constexpr (!Partial) atomicOr(&bad, 1);
+    }
+    __syncthreads();
+    if constexpr (!Partial) {
+        if (bad) {
+            if (tid == 0 && skip) *skip = 0;
+            if (tid == 0 && !skip) {
+                pl[0] = pl[1] = pl[2] = 0;
+                if (plan_err) { *plan_err = 1; __threadfence_system(); }
+            }
+            return;
+        }
+    }
+    int c = 0;
+    const int nw = (n + 31) >> 5;
+    for (int w = 0; w < nw; ++w) c += __popc(mask[tid][w]);
+    count[tid] = c;
+    __syncthreads();
+    int g = 0, off = 0;
+    if (c) for (int e = 0; e < n_expert; ++e) {
+        const int other = count[e];
+        const bool before = other && (mode == 2 ?
+            (other > c || (other == c && first[e] < first[tid])) : first[e] < first[tid]);
+        if (before) { ++g; off += other; }
+    }
+    offset[tid] = off;
+    __syncthreads();
+    int32_t* start = pl + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    auto* ptr = reinterpret_cast<unsigned long long*>(pl + ptr_off);
+    int32_t* start2 = pl + ptr_off + 4 * capx;
+    if (c) {
+        const int slot = res[tid];
+        ptr[g] = (unsigned long long)(cache_base + (slot_off ? (size_t)slot_off[slot] : (size_t)slot * (size_t)blob));
+        start[g] = off;
+    }
+    if (tid == 0) {
+        int groups = 0, entries = 0;
+        for (int e = 0; e < n_expert; ++e) { groups += count[e] != 0; entries += count[e]; }
+        start[groups] = entries; start2[0] = entries;
+        pl[0] = groups; pl[1] = entries; pl[2] = 0;
+    }
+    for (int i = tid; i < n; i += 256) {
+        const int e = ids[i];
+        if (e < 0 || e >= n_expert || res[e] < 0) continue;
+        const int word = i >> 5, bit = i & 31;
+        int rank = __popc(mask[e][word] & ((1u << bit) - 1u));
+        for (int w = 0; w < word; ++w) rank += __popc(mask[e][w]);
+        const int pos = offset[e] + rank;
+        dst[pos] = i; tok[pos] = i / k;
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0 && skip) *skip = ring;
+}
+
+inline int resident_plan_fast_mode() {
+    const char* value = std::getenv("STRATA_RESIDENT_PLAN_FAST");
+    return value && value[0] == '1' && !value[1] ? 1 : value && value[0] == '2' && !value[1] ? 2 : 0;
+}
+#endif
 template <int NT, bool AllowPartial = false>
 __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
                                      int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
@@ -2141,6 +2657,111 @@ __global__ void __launch_bounds__(NT) route_tail_renorm_kernel(const int32_t* __
 // The same plan in one block of 128 threads (n <= 128): thread i owns entry i. Groups are the distinct experts in
 // order of first occurrence; group g's entries are its occurrences in increasing i - exactly the loop above
 // (S26: the one-thread loop took ~44 us per call on gfx1151, 48 per window).
+#if STRATA_VERIFY_MAX_T > 64
+// Above 1024 entries, a 512-thread CTA loops over entries. A serial shared-memory prefix preserves
+// first-occurrence ordering; the expensive per-entry searches remain parallel.
+template <bool PARTIAL, bool HITS>
+__global__ void __launch_bounds__(512) resident_plan_wide_kernel(const int32_t* __restrict__ ids, int n, int k,
+        const int32_t* __restrict__ res, int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
+        long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip, uint32_t ring, volatile uint32_t* plan_err) {
+    __shared__ int s_ids[2048], s_first[2048], s_rank[2048], s_count[2048], s_pack[2048];
+    __shared__ int bad;
+    const int tid = threadIdx.x;
+    if (tid == 0) bad = 0;
+    __syncthreads();
+    for (int i = tid; i < n; i += blockDim.x) {
+        const int eid = ids[i];
+        const int slot = eid >= 0 && eid < n_expert ? res[eid] : -1;
+        s_ids[i] = HITS && slot < 0 ? -1 : eid;
+        if constexpr (!PARTIAL && !HITS) if (slot < 0) atomicOr(&bad, 1);
+    }
+    __syncthreads();
+    if constexpr (!PARTIAL && !HITS) {
+        if (bad) {
+            if (tid == 0 && skip) *skip = 0;
+            if (tid == 0 && !skip) {
+                pl[0] = 0; pl[1] = 0; pl[2] = 0;
+                if (plan_err) { *plan_err = 1; __threadfence_system(); }
+            }
+            return;
+        }
+    }
+    for (int i = tid; i < n; i += blockDim.x) {
+        const int eid = s_ids[i];
+        const int slot = eid >= 0 && eid < n_expert ? res[eid] : -1;
+        int first = i, rank = 0, count = 0;
+        if (slot >= 0) for (int j = 0; j < n; ++j) if (s_ids[j] == eid) {
+            if (j < first) first = j;
+            if (j < i) ++rank;
+            ++count;
+        }
+        s_first[i] = first; s_rank[i] = rank; s_count[i] = slot >= 0 && first == i ? count : 0;
+    }
+    __syncthreads();
+    int32_t* start = pl + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*)(pl + ptr_off);
+    int32_t* start2 = pl + ptr_off + 4 * capx;
+    if (tid == 0) {
+        int groups = 0, entries = 0;
+        for (int i = 0; i < n; ++i) if (s_count[i]) {
+            s_pack[i] = (entries << 16) | groups;
+            entries += s_count[i]; ++groups;
+        }
+        const int final_entries = PARTIAL || HITS ? entries : n;
+        start[groups] = final_entries; start2[0] = final_entries;
+        pl[0] = groups; pl[1] = final_entries; pl[2] = 0;
+    }
+    __syncthreads();
+    for (int i = tid; i < n; i += blockDim.x) {
+        const int eid = s_ids[i];
+        const int slot = eid >= 0 && eid < n_expert ? res[eid] : -1;
+        if (slot < 0) continue;
+        const int first = s_first[i], packed = s_pack[first];
+        const int group = packed & 0xffff, offset = packed >> 16;
+        if (i == first) {
+            ptr[group] = (unsigned long long)(cache_base + (slot_off ? (size_t)slot_off[slot] : (size_t)slot * (size_t)blob));
+            start[group] = offset;
+        }
+        dst[offset + s_rank[i]] = i;
+        tok[offset + s_rank[i]] = i / k;
+    }
+    if constexpr (!HITS) {
+        __threadfence(); __syncthreads();
+        if (tid == 0 && skip) *skip = ring;
+    }
+}
+
+__global__ void __launch_bounds__(512) route_tail_renorm_wide_kernel(const int32_t* ids, float* w,
+        const int32_t* res, int n_tok, int k, int n_expert, int tail_rank) {
+    __shared__ int s_ids[2048];
+    __shared__ uint8_t s_skip[2048];
+    const int tid = threadIdx.x, n = n_tok * k;
+    for (int i = tid; i < n; i += blockDim.x) s_ids[i] = ids[i];
+    __syncthreads();
+    for (int i = tid; i < n; i += blockDim.x) {
+        const int eid = s_ids[i]; uint8_t sk = 0;
+        if (eid >= 0 && eid < n_expert && res[eid] < 0) {
+            int min_r = k;
+            for (int j = 0; j < n; ++j) if (s_ids[j] == eid && j % k < min_r) min_r = j % k;
+            if (min_r >= tail_rank) sk = 1;
+        }
+        s_skip[i] = sk;
+    }
+    __syncthreads();
+    for (int t = tid; t < n_tok; t += blockDim.x) {
+        float orig_sum = 0.0f, kept_sum = 0.0f;
+        for (int r = 0; r < k; ++r) { const float wr = w[t*k+r]; orig_sum += wr; if (!s_skip[t*k+r]) kept_sum += wr; }
+        if (kept_sum > 0.0f && kept_sum < orig_sum) {
+            const float scale = orig_sum / kept_sum;
+            for (int r = 0; r < k; ++r) w[t*k+r] = s_skip[t*k+r] ? 0.0f : w[t*k+r] * scale;
+        }
+    }
+}
+#endif
+
 __global__ void resident_plan_par_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
                                          int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
                                          long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
@@ -2225,6 +2846,33 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err,
                    bool allow_partial) {
+#if !defined(__HIPCC__)
+    const int fast_mode = resident_plan_fast_mode();
+    // The Q4 T=1 warp path assumes distinct IDs and emits one group per
+    // entry even for duplicate synthetic inputs. Preserve its exact mode-1
+    // behavior rather than silently changing that legacy contract.
+#if defined(STRATA_Q4_OPT)
+    const bool legacy_t1 = fast_mode == 1 && !allow_partial && n_entries == k &&
+                           n_entries <= 32 && route_and_plan_256x8_supported();
+#else
+    const bool legacy_t1 = false;
+#endif
+    if (fast_mode && !legacy_t1 && n_expert > 0 && n_expert <= 256 && n_entries >= 0 && n_entries <= 1280) {
+        if (allow_partial)
+            resident_plan_indexed_kernel<true><<<1, 256, 0, (cudaStream_t)stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, skip, ring, plan_err, fast_mode);
+        else
+            resident_plan_indexed_kernel<false><<<1, 256, 0, (cudaStream_t)stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, skip, ring, plan_err, fast_mode);
+        check("resident_plan_indexed"); return;
+    }
+#endif
+#if STRATA_VERIFY_MAX_T > 64
+    if (n_entries > kResidentPlanMax) {
+        if (n_entries > kResidentPlanWide) { std::fprintf(stderr, "resident_plan: too many entries\n"); std::exit(1); }
+        if (allow_partial) resident_plan_wide_kernel<true, false><<<1, 512, 0, (cudaStream_t)stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, skip, ring, plan_err);
+        else resident_plan_wide_kernel<false, false><<<1, 512, 0, (cudaStream_t)stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, skip, ring, plan_err);
+        check("resident_plan_wide"); return;
+    }
+#endif
     if (allow_partial) {
         if (n_entries > kResidentPlanNarrow) {
             if (kResidentPlanMax > kResidentPlanNarrow && n_entries <= kResidentPlanMax)
@@ -2292,6 +2940,20 @@ void route_and_plan_256x8(const float*, int32_t*, float*, int, const int32_t*, c
 void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                         long long capx, void* stream) {
+#if !defined(__HIPCC__)
+    const int fast_mode = resident_plan_fast_mode();
+    if (fast_mode && n_expert > 0 && n_expert <= 256 && n_entries >= 0 && n_entries <= 1280) {
+        resident_plan_indexed_kernel<true><<<1, 256, 0, (cudaStream_t)stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, nullptr, 0, nullptr, fast_mode);
+        check("resident_hits_plan_indexed"); return;
+    }
+#endif
+#if STRATA_VERIFY_MAX_T > 64
+    if (n_entries > kResidentPlanMax) {
+        if (n_entries > kResidentPlanWide) { std::fprintf(stderr, "resident_hits_plan: too many entries\n"); std::exit(1); }
+        resident_plan_wide_kernel<true, true><<<1, 512, 0, (cudaStream_t)stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, nullptr, 0, nullptr);
+        check("resident_hits_plan_wide"); return;
+    }
+#endif
     if (n_entries > kResidentPlanNarrow) {
         if (kResidentPlanMax > kResidentPlanNarrow && n_entries <= kResidentPlanMax)
             resident_hits_plan_kernel<kResidentPlanMax><<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(
@@ -2310,6 +2972,13 @@ void route_tail_renorm(const int32_t* ids, float* weights, const int32_t* res_la
                        int tail_rank, void* stream) {
     const int n_entries = n_tok * k;
     if (tail_rank <= 0 || n_entries <= 0) return;
+#if STRATA_VERIFY_MAX_T > 64
+    if (n_entries > kResidentPlanMax) {
+        if (n_entries > kResidentPlanWide) { std::fprintf(stderr, "route_tail_renorm: too many entries\n"); std::exit(1); }
+        route_tail_renorm_wide_kernel<<<1, 512, 0, (cudaStream_t)stream>>>(ids, weights, res_layer, n_tok, k, n_expert, tail_rank);
+        check("route_tail_renorm_wide"); return;
+    }
+#endif
     if (n_entries > kResidentPlanNarrow) {
         if (kResidentPlanMax > kResidentPlanNarrow && n_entries <= kResidentPlanMax)
             route_tail_renorm_kernel<kResidentPlanMax><<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(

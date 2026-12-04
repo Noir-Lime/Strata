@@ -19,6 +19,27 @@
 
 namespace strata::kernels {
 
+// Each group owns a distinct slot; rows are contiguous in the shared input.
+inline constexpr int kKvAppendMaxGroups = kWindowMaxT;
+static_assert(kKvAppendMaxGroups <= 128, "grouped append supports at most 128 host groups");
+struct KvAppendQ8Groups {
+    struct Group {
+        int8_t* k_q;
+        int8_t* v_q;
+        uint16_t* k_scale;
+        uint16_t* v_scale;
+        const int32_t* page_table;
+        KvHostPools host;
+        int first;
+        int ntok;
+    } group[kKvAppendMaxGroups]{};
+    int ng = 0;
+};
+// Host descriptor; the CUDA launcher passes bounded banks to device kernels.
+void kv_append_q8_groups(const KvAppendQ8Groups& groups, const int32_t* step, int step_stride,
+                         const float* kcur, const float* vcur, int cur_stride, int n_tok,
+                         const QsaShapes& shapes, void* stream);
+
 inline constexpr int KV_Q8_GROUP = 64;
 
 /// Bytes per cell (one token, one layer): K and V codes plus their scales.

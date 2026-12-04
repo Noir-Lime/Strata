@@ -820,6 +820,7 @@ constexpr int GMAX = 8;                          // entries per group (tokens ro
 // passes are bitwise the one wide pass; SKIP = 0 is the kernel as it was.
 constexpr int kGroupPasses = (kVerifyMaxT + GMAX - 1) / GMAX;
 static_assert(kGroupPasses * GMAX >= kVerifyMaxT, "a verify window's group can exceed the passes' entries");
+static_assert(kGroupPasses <= 16, "add grouped S2 passes for windows above 128 rows");
 constexpr int GU_ROWS = 32;                      // gate/up rows per block: 4 per warp
 constexpr int D_ROWS = 64;                       // down rows per block: 8 per warp
 
@@ -850,13 +851,13 @@ __global__ void __launch_bounds__(256) gu_grouped_kernel(const unsigned long lon
                                                          const int32_t* __restrict__ ent_tok,
                                                          const uint8_t* __restrict__ x_q8_0,
                                                          const float* __restrict__ x_scales,
-                                                         float* __restrict__ gate_up, int cap_entries) {
+                                                         float* __restrict__ gate_up, int cap_entries, int extra_skip = 0) {
     __shared__ int xs_q[GMAX][H / 4];          // the entries' int8 activations as words (2560 B each)
     __shared__ float xs_d[GMAX][H / 32];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
-    const int e0 = grp_start[g] + SKIP, ne = min(grp_start[g + 1] - e0, GMAX);
-    if (SKIP > 0 && ne <= 0) return;
+    const int e0 = grp_start[g] + SKIP + extra_skip, ne = min(grp_start[g + 1] - e0, GMAX);
+    if (ne <= 0) return;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     for (int i = t; i < ne * (H / 32); i += blockDim.x) {
         const int k = i / (H / 32), c = i - k * (H / 32);
@@ -914,13 +915,13 @@ __global__ void __launch_bounds__(256) down_grouped_kernel(const unsigned long l
                                                            const int32_t* __restrict__ ent_dst,
                                                            const uint8_t* __restrict__ h_q8_0,
                                                            const float* __restrict__ h_scales,
-                                                           float* __restrict__ out) {
+                                                           float* __restrict__ out, int extra_skip = 0) {
     __shared__ int hs_q[GMAX][FF / 4];
     __shared__ float hs_d[GMAX][FF / 32];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
-    const int e0 = grp_start[g] + SKIP, ne = min(grp_start[g + 1] - e0, GMAX);
-    if (SKIP > 0 && ne <= 0) return;
+    const int e0 = grp_start[g] + SKIP + extra_skip, ne = min(grp_start[g + 1] - e0, GMAX);
+    if (ne <= 0) return;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     for (int i = t; i < ne * (FF / 32); i += blockDim.x) {
         const int k = i / (FF / 32), c = i - k * (FF / 32);
@@ -989,13 +990,13 @@ __global__ void __launch_bounds__(256) gu_grouped_t_kernel(const unsigned long l
                                                            const int32_t* __restrict__ ent_tok,
                                                            const uint8_t* __restrict__ x_q8_0,
                                                            const float* __restrict__ x_scales,
-                                                           float* __restrict__ gate_up, int cap_entries) {
+                                                           float* __restrict__ gate_up, int cap_entries, int extra_skip = 0) {
     constexpr int NC = H / 32;
     __shared__ int xs_w[8 * MAX_E * NC];
     __shared__ int2 xs_dh[MAX_E * NC];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
-    const int e0 = grp_start[g] + SKIP, ne = min(grp_start[g + 1] - e0, GMAX);
+    const int e0 = grp_start[g] + SKIP + extra_skip, ne = min(grp_start[g + 1] - e0, GMAX);
     if (ne <= 0) return;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const uint8_t* blob = (const uint8_t*) grp_ptr[g];
@@ -1101,13 +1102,13 @@ __global__ void __launch_bounds__(256) down_grouped_t_kernel(const unsigned long
                                                              const int32_t* __restrict__ ent_dst,
                                                              const uint8_t* __restrict__ h_q8_0,
                                                              const float* __restrict__ h_scales,
-                                                             float* __restrict__ out) {
+                                                             float* __restrict__ out, int extra_skip = 0) {
     constexpr int NC = FF / 32;
     __shared__ int hs_w[8 * MAX_E * NC];
     __shared__ int2 hs_dh[MAX_E * NC];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
-    const int e0 = grp_start[g] + SKIP, ne = min(grp_start[g + 1] - e0, GMAX);
+    const int e0 = grp_start[g] + SKIP + extra_skip, ne = min(grp_start[g + 1] - e0, GMAX);
     if (ne <= 0) return;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const uint8_t* blob = (const uint8_t*) grp_ptr[g];
@@ -1283,6 +1284,21 @@ static void grouped_s2_impl(const unsigned long long* grp_ptr, const int32_t* gr
                 if (second)
                     gu_grouped_t_kernel<GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales,
                                                                     gate_up, (int) cap_entries);
+            if constexpr (kGroupPasses > 2)
+                if (max_group > 2 * GMAX)
+                    gu_grouped_t_kernel<2 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+            if constexpr (kGroupPasses > 3)
+                if (max_group > 3 * GMAX)
+                    gu_grouped_t_kernel<3 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+#if STRATA_VERIFY_MAX_T > 32
+#define STRATA_S2_GU_T(P) if (max_group > (P) * GMAX) gu_grouped_t_kernel<(P) * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries)
+            STRATA_S2_GU_T(4); STRATA_S2_GU_T(5); STRATA_S2_GU_T(6); STRATA_S2_GU_T(7);
+#undef STRATA_S2_GU_T
+#endif
+#if STRATA_VERIFY_MAX_T > 64
+            for (int p = 8; p < kGroupPasses && max_group > p * GMAX; ++p)
+                gu_grouped_t_kernel<0><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries, p * GMAX);
+#endif
         } else {
             gu_grouped_kernel<0><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up,
                                                        (int) cap_entries);
@@ -1290,6 +1306,21 @@ static void grouped_s2_impl(const unsigned long long* grp_ptr, const int32_t* gr
                 if (second)
                     gu_grouped_kernel<GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales,
                                                                   gate_up, (int) cap_entries);
+            if constexpr (kGroupPasses > 2)
+                if (max_group > 2 * GMAX)
+                    gu_grouped_kernel<2 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+            if constexpr (kGroupPasses > 3)
+                if (max_group > 3 * GMAX)
+                    gu_grouped_kernel<3 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+#if STRATA_VERIFY_MAX_T > 32
+#define STRATA_S2_GU(P) if (max_group > (P) * GMAX) gu_grouped_kernel<(P) * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries)
+            STRATA_S2_GU(4); STRATA_S2_GU(5); STRATA_S2_GU(6); STRATA_S2_GU(7);
+#undef STRATA_S2_GU
+#endif
+#if STRATA_VERIFY_MAX_T > 64
+            for (int p = 8; p < kGroupPasses && max_group > p * GMAX; ++p)
+                gu_grouped_kernel<0><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries, p * GMAX);
+#endif
         }
         check("moe_grouped_s2/gu", stream);
     }
@@ -1330,10 +1361,36 @@ static void grouped_s2_impl(const unsigned long long* grp_ptr, const int32_t* gr
                 down_grouped_t_kernel<0><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
             if constexpr (kWide)
                 if (second) down_grouped_t_kernel<GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+            if constexpr (kGroupPasses > 2)
+                if (max_group > 2 * GMAX) down_grouped_t_kernel<2 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+            if constexpr (kGroupPasses > 3)
+                if (max_group > 3 * GMAX) down_grouped_t_kernel<3 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+#if STRATA_VERIFY_MAX_T > 32
+#define STRATA_S2_DOWN_T(P) if (max_group > (P) * GMAX) down_grouped_t_kernel<(P) * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out)
+            STRATA_S2_DOWN_T(4); STRATA_S2_DOWN_T(5); STRATA_S2_DOWN_T(6); STRATA_S2_DOWN_T(7);
+#undef STRATA_S2_DOWN_T
+#endif
+#if STRATA_VERIFY_MAX_T > 64
+            for (int p = 8; p < kGroupPasses && max_group > p * GMAX; ++p)
+                down_grouped_t_kernel<0><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out, p * GMAX);
+#endif
         } else {
             down_grouped_kernel<0><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
             if constexpr (kWide)
                 if (second) down_grouped_kernel<GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+            if constexpr (kGroupPasses > 2)
+                if (max_group > 2 * GMAX) down_grouped_kernel<2 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+            if constexpr (kGroupPasses > 3)
+                if (max_group > 3 * GMAX) down_grouped_kernel<3 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+#if STRATA_VERIFY_MAX_T > 32
+#define STRATA_S2_DOWN(P) if (max_group > (P) * GMAX) down_grouped_kernel<(P) * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out)
+            STRATA_S2_DOWN(4); STRATA_S2_DOWN(5); STRATA_S2_DOWN(6); STRATA_S2_DOWN(7);
+#undef STRATA_S2_DOWN
+#endif
+#if STRATA_VERIFY_MAX_T > 64
+            for (int p = 8; p < kGroupPasses && max_group > p * GMAX; ++p)
+                down_grouped_kernel<0><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out, p * GMAX);
+#endif
         }
         check("moe_grouped_s2/down", stream);
     }

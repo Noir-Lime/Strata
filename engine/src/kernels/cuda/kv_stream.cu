@@ -170,28 +170,31 @@ __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_
     resolve_body(m, ids, steps, n_q, cap, page_size);
 }
 
-// Lean per-kernel parameter structs to stay well within CUDA's 4 KB pass-by-value kernel argument limit.
+// Two <=2 KiB banks, captured by value, fit together under the 4 KiB kernel argument limit.
+constexpr int kResolveBankSize = 16;
 struct KvResolveMapGroups {
-    KvStreamMap map[kKvResolveMaxGroups];
-    int first[kKvResolveMaxGroups];
-    int ntok[kKvResolveMaxGroups];
+    KvStreamMap map[kResolveBankSize];
+    int first[kResolveBankSize];
+    int ntok[kResolveBankSize];
     int ng;
 };
 static_assert(sizeof(KvResolveMapGroups) <= 2048, "sm_86 4KB kernel param limit");
-
+static_assert(2 * sizeof(KvResolveMapGroups) + 64 <= 4096);
 struct KvCopyGroups {
-    int32_t* ctl[kKvResolveMaxGroups];
-    int32_t* miss_block[kKvResolveMaxGroups];
-    int32_t* miss_slot[kKvResolveMaxGroups];
-    Runs runs[kKvResolveMaxGroups];
+    int32_t* ctl[kResolveBankSize];
+    int32_t* miss_block[kResolveBankSize];
+    int32_t* miss_slot[kResolveBankSize];
+    Runs runs[kResolveBankSize];
     int ng;
 };
 static_assert(sizeof(KvCopyGroups) <= 2048, "sm_86 4KB kernel param limit");
-
+static_assert(2 * sizeof(KvCopyGroups) <= 4096);
 // One block per distinct streamed slot: resolves all ntok[g] contiguous rows of slot g in a single epoch.
-__global__ void __launch_bounds__(RT) resolve_groups_kernel(KvResolveMapGroups mg, const int32_t* __restrict__ ids,
+__global__ void __launch_bounds__(RT) resolve_groups_kernel(KvResolveMapGroups lo, KvResolveMapGroups hi, const int32_t* __restrict__ ids,
                                                             const int32_t* __restrict__ steps, int cap, int page_size) {
-    const unsigned g = blockIdx.x;
+    const unsigned group = blockIdx.x;
+    const KvResolveMapGroups& mg = group < kResolveBankSize ? lo : hi;
+    const unsigned g = group % kResolveBankSize;
     if ((int) g >= mg.ng) return;
     const KvStreamMap m = mg.map[g];
     const int first = mg.first[g];
@@ -200,8 +203,10 @@ __global__ void __launch_bounds__(RT) resolve_groups_kernel(KvResolveMapGroups m
 }
 
 // One block-row per distinct streamed slot (blockIdx.y = g): copies that slot's missed blocks from host into VRAM.
-__global__ void copy_groups_kernel(KvCopyGroups cg) {
-    const unsigned g = blockIdx.y;
+__global__ void copy_groups_kernel(KvCopyGroups lo, KvCopyGroups hi) {
+    const unsigned group = blockIdx.y;
+    const KvCopyGroups& cg = group < kResolveBankSize ? lo : hi;
+    const unsigned g = group % kResolveBankSize;
     if ((int) g >= cg.ng) return;
     const int need = cg.ctl[g][2];
     if (need <= 0) return;
@@ -298,9 +303,27 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
         std::fprintf(stderr, "kv_stream_resolve_groups: a block's scale run must be a multiple of 16 bytes\n");
         std::exit(1);
     }
-    KvResolveMapGroups mg{};
-    KvCopyGroups cg{};
-    mg.ng = cg.ng = g.ng;
+    if (g.ng > 2 * kResolveBankSize) {
+        // Preserve the all-groups distinctness check across chunk boundaries.
+        for (int i = 0; i < g.ng; ++i) for (int j = 0; j < i; ++j)
+            if (g.map[i].page_table == g.map[j].page_table || g.map[i].ctl == g.map[j].ctl) {
+                std::fprintf(stderr, "kv_stream_resolve_groups: duplicate KvStreamMap between groups %d and %d\n", j, i);
+                std::exit(1);
+            }
+        for (int first = 0; first < g.ng; first += 2 * kResolveBankSize) {
+            KvResolveGroups chunk{};
+            chunk.ng = std::min(2 * kResolveBankSize, g.ng - first);
+            for (int i = 0; i < chunk.ng; ++i) {
+                const int j = first + i;
+                chunk.map[i] = g.map[j]; chunk.slots[i] = g.slots[j]; chunk.host[i] = g.host[j];
+                chunk.fmt[i] = g.fmt[j]; chunk.first[i] = g.first[j]; chunk.ntok[i] = g.ntok[j];
+            }
+            kv_stream_resolve_groups(chunk, ids, steps, cap, s, stream);
+        }
+        return;
+    }
+    KvResolveMapGroups mg[2]{};
+    KvCopyGroups cg[2]{};
     for (int i = 0; i < g.ng; ++i) {
         if (g.ntok[i] < 1 || g.map[i].n_slots < RT || !g.map[i].page_table || !g.map[i].ctl) {
             std::fprintf(stderr, "kv_stream_resolve_groups: invalid group %d (ntok=%d, n_slots=%lld)\n", i, g.ntok[i],
@@ -314,19 +337,18 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
                 std::exit(1);
             }
         }
-        mg.map[i] = g.map[i];
-        mg.first[i] = g.first[i];
-        mg.ntok[i] = g.ntok[i];
-        cg.ctl[i] = g.map[i].ctl;
-        cg.miss_block[i] = g.map[i].miss_block;
-        cg.miss_slot[i] = g.map[i].miss_slot;
-        cg.runs[i] = runs_of(g.slots[i], g.host[i], g.fmt[i], s);
+        auto& m = mg[i / kResolveBankSize];
+        auto& c = cg[i / kResolveBankSize];
+        const int j = i % kResolveBankSize;
+        m.map[j] = g.map[i]; m.first[j] = g.first[i]; m.ntok[j] = g.ntok[i]; ++m.ng;
+        c.ctl[j] = g.map[i].ctl; c.miss_block[j] = g.map[i].miss_block; c.miss_slot[j] = g.map[i].miss_slot;
+        c.runs[j] = runs_of(g.slots[i], g.host[i], g.fmt[i], s); ++c.ng;
     }
     const cudaStream_t cs = (cudaStream_t) stream;
-    resolve_groups_kernel<<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, (int) s.page_size);
+    resolve_groups_kernel<<<(unsigned) g.ng, RT, 0, cs>>>(mg[0], mg[1], ids, steps, (int) cap, (int) s.page_size);
     check("resolve groups");
     const unsigned copy_x = g.ng <= 1 ? 96u : (g.ng == 2 ? 48u : 32u);
-    copy_groups_kernel<<<dim3(copy_x, (unsigned) g.ng), 128, 0, cs>>>(cg);
+    copy_groups_kernel<<<dim3(copy_x, (unsigned) g.ng), 128, 0, cs>>>(cg[0], cg[1]);
     check("copy groups");
 }
 

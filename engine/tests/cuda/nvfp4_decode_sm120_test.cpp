@@ -14,9 +14,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <vector>
 #include <cuda_fp16.h>
+
+namespace strata::kernels { extern int nvfp4_nt_test_override; }
 
 namespace {
 
@@ -395,7 +398,11 @@ void run_grouped_pair_case(const char* label, int gu_type, int d_type, int n_emb
         den += (double) h0[i] * (double) h0[i];
     }
     const double rel = den > 0.0 ? std::sqrt(num / den) : 0.0;
-    const bool ok = nonfinite == 0 && den > 0.0 && std::isfinite(rel) && rel < 1e-5;
+    const char* gu16 = std::getenv("STRATA_NVFP4_GU_SUB16");
+    const char* down8 = std::getenv("STRATA_NVFP4_DOWN_SUB8");
+    const bool exact_qwen = gu_type == 40 && d_type == 40 && n_embd == 2048 && n_ff == 512 &&
+                            gu16 && gu16[0] == '1' && down8 && down8[0] == '1';
+    const bool ok = nonfinite == 0 && den > 0.0 && std::isfinite(rel) && rel < 1e-5 && (!exact_qwen || bit_diff == 0);
     if (!bench) {
         std::printf("  %-24s G=%2d E/G=%d shift=%zu had=%d: rel=%.2e bitdiff=%zu nonfin=%zu %s\n",
                     label, n_groups, epg, blob_shift, had_block, rel, bit_diff, nonfinite, ok ? "OK" : "FAIL");
@@ -429,12 +436,173 @@ void run_grouped_pair_case(const char* label, int gu_type, int d_type, int n_emb
     if (!ok) std::exit(1);
 }
 
+void run_nt_case(int T, bool bench, bool edges = false) {
+    using namespace strata::kernels;
+    constexpr int N=2048, FF=512;
+    const int groups = (T == 64 ? 113 : 156), entries = T * 8, cap = entries + 5, cap_groups = groups + 3;
+    const NativeExpertLayout L = native_expert_layout(40, 40, N, FF);
+    std::vector<int> counts(groups,1);
+    if (edges) {
+        for (int g=0; g<32; ++g) counts[g] = g + 1;
+        int remain = entries - std::accumulate(counts.begin(), counts.end(), 0);
+        for (int g=32; remain>0; g=32+(g-31)%(groups-32)) { ++counts[g]; --remain; }
+        std::printf("  T=%d NT edge coverage: group sizes 1..32\n", T);
+    } else {
+        // Synthetic aggregate-matched histogram; the actual per-expert counts were not supplied.
+        if (T == 64) {
+            for (int g=0; g<groups; ++g) counts[g] = g<13 ? 16 : g<24 ? 8 : g<62 ? 3 : 2;
+        } else {
+            for (int g=0; g<groups; ++g) counts[g] = g<27 ? 17 : g<56 ? 8 : g<89 ? 4 : 3;
+        }
+        const int high = std::accumulate(counts.begin(), counts.end(), 0, [](int n, int c) { return n + (c >= 16 ? c : 0); });
+        const int mid = std::accumulate(counts.begin(), counts.end(), 0, [](int n, int c) { return n + (c >= 8 ? c : 0); });
+        if (std::accumulate(counts.begin(), counts.end(), 0) != entries) { std::fprintf(stderr,"FAIL histogram size\n"); std::exit(1); }
+        std::printf("  synthetic T=%d experts=%d entries=%d cnt>=8=%d (%.1f%%), cnt>=16=%d (%.1f%%)\n", T, groups, entries, mid, 100.0 * mid / entries, high, 100.0 * high / entries);
+    }
+    std::vector<int32_t> starts(groups+1), dst(entries), tok(entries), perm(entries);
+    std::iota(perm.begin(),perm.end(),0);
+    std::mt19937 rng(671 + T); std::shuffle(perm.begin(),perm.end(),rng);
+    for (int g=0;g<groups;++g) starts[g+1]=starts[g]+counts[g];
+    for (int e=0;e<entries;++e) { dst[e]=perm[e]; tok[e]=perm[e]%T; }
+    std::uniform_int_distribution<int> bytes(0,255), scales(16,80);
+    std::vector<uint8_t> blobs((size_t)groups*L.bytes);
+    for (int g=0;g<groups;++g) {
+        uint8_t* b=blobs.data()+(size_t)g*L.bytes;
+        for (size_t i=0;i<L.tail_off/36;++i) {
+            for (int j=0;j<4;++j) b[i*36+j]=(uint8_t)scales(rng);
+            for (int j=4;j<36;++j) b[i*36+j]=(uint8_t)bytes(rng);
+        }
+        const float tail[4]={0.015f,0.018f,(1+g%4)*0.00005f,0.f};
+        std::memcpy(b+L.tail_off,tail,sizeof(tail));
+    }
+    std::uniform_real_distribution<float> dist(-1.f,1.f);
+    std::vector<float> x((size_t)T*N); for (float& v:x) v=dist(rng);
+    uint8_t* d_blobs=nullptr; unsigned long long* d_ptr=nullptr;
+    int32_t *d_start=nullptr,*d_ng=nullptr,*d_dst=nullptr,*d_tok=nullptr;
+    float *d_x=nullptr,*d_out=nullptr; void *d_xq=nullptr,*d_scratch=nullptr;
+    ck(cudaMalloc(&d_blobs,blobs.size()),"NT blobs"); ck(cudaMemcpy(d_blobs,blobs.data(),blobs.size(),cudaMemcpyHostToDevice),"NT blobs H2D");
+    std::vector<unsigned long long> ptrs(cap_groups,0);
+    for (int g=0;g<groups;++g) ptrs[g]=(unsigned long long)(d_blobs+(size_t)g*L.bytes);
+    ck(cudaMalloc(&d_ptr,ptrs.size()*8),"NT ptr"); ck(cudaMemcpy(d_ptr,ptrs.data(),ptrs.size()*8,cudaMemcpyHostToDevice),"NT ptr H2D");
+    ck(cudaMalloc(&d_start,starts.size()*4),"NT starts"); ck(cudaMemcpy(d_start,starts.data(),starts.size()*4,cudaMemcpyHostToDevice),"NT starts H2D");
+    ck(cudaMalloc(&d_ng,4),"NT ng"); ck(cudaMemcpy(d_ng,&groups,4,cudaMemcpyHostToDevice),"NT ng H2D");
+    ck(cudaMalloc(&d_dst,dst.size()*4),"NT dst"); ck(cudaMemcpy(d_dst,dst.data(),dst.size()*4,cudaMemcpyHostToDevice),"NT dst H2D");
+    ck(cudaMalloc(&d_tok,tok.size()*4),"NT tok"); ck(cudaMemcpy(d_tok,tok.data(),tok.size()*4,cudaMemcpyHostToDevice),"NT tok H2D");
+    ck(cudaMalloc(&d_x,x.size()*4),"NT x"); ck(cudaMemcpy(d_x,x.data(),x.size()*4,cudaMemcpyHostToDevice),"NT x H2D");
+    ck(cudaMalloc(&d_xq,(size_t)T*(N/32)*36),"NT xq");
+    const size_t fa=((size_t)cap*FF*sizeof(float)+255)&~size_t(255);
+    const size_t scratch_bytes=3*fa+(size_t)cap*(FF/32)*36;
+    ck(cudaMalloc(&d_scratch,scratch_bytes+256),"NT scratch + guard");
+    ck(cudaMemset(d_scratch,0xa5,scratch_bytes+256),"NT scratch guard init");
+    ck(cudaMalloc(&d_out,(size_t)cap*N*4),"NT out");
+    cudaStream_t stream; ck(cudaStreamCreate(&stream),"NT stream");
+    for (int t=0;t<T;t+=4) native_quantize_q8_1(d_x+(size_t)t*N,(uint8_t*)d_xq+(size_t)t*(N/32)*36,N,4,stream);
+    ck(cudaStreamSynchronize(stream),"NT quant sync");
+    native_grouped_set_v1(false);
+    native_expert_set_mode(8,0);
+    std::vector<float> scalar((size_t)cap*N), got(scalar.size());
+    auto capture = [&](int nt, std::vector<float>& result, const char* label) {
+        nvfp4_nt_test_override=nt;
+        nvfp4_decode_sm120_set_override(0);
+        ck(cudaMemsetAsync(d_out,0xff,result.size()*4,stream),"NT poison");
+        ck(cudaStreamSynchronize(stream),"NT poison sync");
+        cudaGraph_t graph; cudaGraphExec_t exec;
+        ck(cudaStreamBeginCapture(stream,cudaStreamCaptureModeThreadLocal),"NT begin");
+        native_expert_grouped(L,d_ptr,d_start,d_ng,d_dst,d_tok,cap_groups,cap,d_xq,d_scratch,d_out,stream);
+        ck(cudaStreamEndCapture(stream,&graph),"NT end");
+        ck(cudaGraphInstantiate(&exec,graph,nullptr,nullptr,0),"NT instantiate");
+        // Change host controls after capture: graph node arguments must retain the tile size.
+        nvfp4_nt_test_override = 4;
+        nvfp4_decode_sm120_set_override(0);
+        ck(cudaGraphLaunch(exec,stream),"NT replay"); ck(cudaStreamSynchronize(stream),"NT sync");
+        ck(cudaMemcpy(result.data(),d_out,result.size()*4,cudaMemcpyDeviceToHost),"NT D2H");
+        for (int rep=0;rep<2;++rep) {
+            ck(cudaMemsetAsync(d_out,0xff,result.size()*4,stream),"NT repoison");
+            ck(cudaGraphLaunch(exec,stream),"NT replay again"); ck(cudaStreamSynchronize(stream),"NT replay sync");
+            std::vector<float> repeat(result.size());
+            ck(cudaMemcpy(repeat.data(),d_out,repeat.size()*4,cudaMemcpyDeviceToHost),"NT replay D2H");
+            if (std::memcmp(result.data(),repeat.data(),result.size()*4)) { std::fprintf(stderr,"FAIL %s graph bits\n",label); std::exit(1); }
+        }
+        if (bench) {
+            cudaEvent_t a,b; ck(cudaEventCreate(&a),"bench start"); ck(cudaEventCreate(&b),"bench end");
+            for (int j=0;j<5;++j) ck(cudaGraphLaunch(exec,stream),"bench warm"); ck(cudaEventRecord(a,stream),"bench record");
+            for (int j=0;j<20;++j) ck(cudaGraphLaunch(exec,stream),"bench launch"); ck(cudaEventRecord(b,stream),"bench record end");
+            ck(cudaEventSynchronize(b),"bench wait"); float ms=0; ck(cudaEventElapsedTime(&ms,a,b),"bench elapsed");
+            std::printf("  T=%d %s %.4f ms/step\n",T,label,ms/20); cudaEventDestroy(a); cudaEventDestroy(b);
+        }
+        ck(cudaGraphExecDestroy(exec),"NT destroy exec"); ck(cudaGraphDestroy(graph),"NT destroy graph");
+    };
+    capture(4,scalar,"scalar-NT4");
+    capture(8,got,"scalar-NT8");
+    {
+        auto check_bits = [&](const char* label) {
+            size_t diff = 0;
+            for (int e=0; e<entries; ++e) for (int r=0; r<N; ++r) {
+                const size_t i = (size_t)dst[e]*N+r;
+                if (!std::isfinite(scalar[i]) || !std::isfinite(got[i])) { std::fprintf(stderr,"FAIL nonfinite %s\n",label); std::exit(1); }
+                diff += std::memcmp(&scalar[i], &got[i], sizeof(float)) != 0;
+            }
+            std::printf("  T=%d %s vs NT4 bitdiff=%zu\n",T,label,diff);
+            if (diff) { std::fprintf(stderr,"FAIL %s parity\n",label); std::exit(1); }
+        };
+        check_bits("NT8");
+        const std::vector<float> nt8 = got;
+#ifdef _WIN32
+        _putenv_s("STRATA_NVFP4_SCALE_LUT", "1");
+#else
+        setenv("STRATA_NVFP4_SCALE_LUT", "1", 1);
+#endif
+        capture(8,got,"scale-LUT-NT8");
+#ifdef _WIN32
+        _putenv_s("STRATA_NVFP4_SCALE_LUT", "0");
+#else
+        setenv("STRATA_NVFP4_SCALE_LUT", "0", 1);
+#endif
+        size_t lut_diff = 0;
+        for (int e=0; e<entries; ++e) for (int r=0; r<N; ++r) {
+            const size_t i = (size_t)dst[e]*N+r;
+            if (!std::isfinite(nt8[i]) || !std::isfinite(got[i])) { std::fprintf(stderr,"FAIL nonfinite scale LUT\n"); std::exit(1); }
+            lut_diff += std::memcmp(&nt8[i], &got[i], sizeof(float)) != 0;
+        }
+        std::printf("  T=%d scale-LUT vs NT8 bitdiff=%zu\n",T,lut_diff);
+        if (lut_diff) { std::fprintf(stderr,"FAIL scale LUT parity\n"); std::exit(1); }
+        capture(16,got,"scalar-GU16-DOWN8");
+        check_bits("GU16-DOWN8");
+    }
+    std::vector<uint8_t> scratch_guard(256);
+    ck(cudaMemcpy(scratch_guard.data(),(uint8_t*)d_scratch+scratch_bytes,scratch_guard.size(),cudaMemcpyDeviceToHost),"NT scratch guard D2H");
+    if (!std::all_of(scratch_guard.begin(),scratch_guard.end(),[](uint8_t v){ return v == 0xa5; })) {
+        std::fprintf(stderr,"FAIL NT scratch guard overwritten\n"); std::exit(1);
+    }
+    nvfp4_nt_test_override=-1;
+    nvfp4_decode_sm120_set_override(-1); native_expert_set_mode(-1,0);
+    cudaStreamDestroy(stream); cudaFree(d_blobs); cudaFree(d_ptr); cudaFree(d_start); cudaFree(d_ng);
+    cudaFree(d_dst); cudaFree(d_tok); cudaFree(d_x); cudaFree(d_xq); cudaFree(d_scratch); cudaFree(d_out);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool bench = false;
+    bool bench = false, nt_bench = false;
     for (int i = 1; i < argc; ++i)
         if (std::strcmp(argv[i], "--bench") == 0) bench = true;
+        else if (std::strcmp(argv[i], "--nt-bench") == 0) nt_bench = true;
+    if (nt_bench) {
+#ifdef _WIN32
+        _putenv_s("STRATA_NVFP4_GU_SUB16", "1");
+        _putenv_s("STRATA_NVFP4_DOWN_SUB8", "1");
+        _putenv_s("STRATA_NVFP4_SCALE_LUT", "0");
+#else
+        setenv("STRATA_NVFP4_GU_SUB16", "1", 1);
+        setenv("STRATA_NVFP4_DOWN_SUB8", "1", 1);
+        setenv("STRATA_NVFP4_SCALE_LUT", "0", 1);
+#endif
+        int device = 0; cudaDeviceProp prop{};
+        ck(cudaGetDevice(&device), "device"); ck(cudaGetDeviceProperties(&prop, device), "properties");
+        if (prop.major < 8) return 77;
+        run_nt_case(64, true); run_nt_case(128, true); run_nt_case(128, false, true);
+        return 0;
+    }
     strata::kernels::nvfp4_decode_sm120_set_override(1);
     if (!strata::kernels::nvfp4_decode_sm120_available()) {
         std::printf("nvfp4_decode_sm120_test: skipping (requires Blackwell sm_120a/sm_121a)\n");
@@ -467,6 +635,9 @@ int main(int argc, char** argv) {
     run_grouped_pair_case("IQ1_M/IQ4_NL ff640", 29, 20, 2560, 640, 24, 2, 0, 0, 1.f, 1.f, 1.f, bench);
     run_grouped_pair_case("Q2_0/Q2_0 ff640", 42, 42, 2560, 640, 24, 2, 0, 0, 1.f, 1.f, 1.f, bench);
     run_grouped_pair_case("NVFP4/NVFP4 ff640", 40, 40, 2560, 640, 24, 2, 0, 0, 0.003f, 0.003f, 0.003f, bench);
+    // The 512-wide NVFP4 paths and their opt-outs must preserve every output bit.
+    for (int n : {1, 2, 3, 4, 5, 7, 8, 9, 15, 16})
+        run_grouped_pair_case("NVFP4 2048/512", 40, 40, 2048, 512, 2, n, 0, 0, 0.003f, 0.003f, 0.003f, bench);
 
     std::printf("nvfp4_decode_sm120_test: ok\n");
     return 0;

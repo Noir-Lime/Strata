@@ -761,12 +761,13 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         }
 #endif
     };
-    // Parallelize large in-memory/mmap prompt batches (n >= 2048 rows = >= 128 tokens) across up to 8 CPU threads:
+    // Keep resident windows of up to 128 tokens serial; parallelize larger batches and cold mapped batches.
     // each row reads immutable `impl_->data` and writes disjoint `out + i * PLE_HEAD_DIM` via `impl_->decode`, so the
     // decoded floats are bit-for-bit identical to the serial loop while eliminating the ~40 ms single-thread FP8/BF16
     // PLE dequant stall on NVFP4 and non-IQ4_NL tables.
     const unsigned max_thr = std::thread::hardware_concurrency();
-    const unsigned n_thr = (impl_->data != nullptr && n >= 2048 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
+    const bool resident_window = n <= 2048 && (impl_->locked || impl_->faulted);
+    const unsigned n_thr = (impl_->data != nullptr && n >= 2048 && !resident_window && max_thr > 1) ? std::min(8u, max_thr) : 1u;
     if (n_thr > 1u) {
         const bool in_ram = impl_->locked || impl_->faulted;
         const uint8_t* data = impl_->data;
@@ -828,6 +829,29 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             strata::core::progress_beat();
         }
         impl_->bytes_read += valid_rows.load(std::memory_order_relaxed) * (uint64_t) rb;
+        return true;
+    }
+    const char* overlap = std::getenv("STRATA_BATCH_PLE_OVERLAP");
+    if (overlap != nullptr && overlap[0] != 0 && overlap[0] != '0' &&
+        impl_->data != nullptr && (impl_->locked || impl_->faulted)) {
+        const uint8_t* data = impl_->data;
+        const uint64_t n_rows = impl_->n_rows;
+        const size_t rb = impl_->rb;
+        uint64_t valid_rows = 0;
+        for (size_t i = 0; i < n; ++i) {
+#if defined(__GNUC__) || defined(__clang__)
+            if (i + 16 < n && rows[i + 16] < n_rows)
+                __builtin_prefetch(data + (size_t) rows[i + 16] * rb, 0, 0);
+#endif
+            if (rows[i] >= n_rows) {
+                std::memset(out + i * PLE_HEAD_DIM, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+                continue;
+            }
+            impl_->decode(data + (size_t) rows[i] * rb, out + i * PLE_HEAD_DIM);
+            ++valid_rows;
+        }
+        strata::core::progress_beat();
+        impl_->bytes_read += valid_rows * (uint64_t) rb;
         return true;
     }
     hint(0, std::min(n, kWin));

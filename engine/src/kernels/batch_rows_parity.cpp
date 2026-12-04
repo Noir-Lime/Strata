@@ -148,7 +148,7 @@ void attn_case(int rows, bool int8) {
         for (int64_t i = 0; i < pages; ++i) table[i] = (int32_t) i;
         std::shuffle(table.begin(), table.end(), rng);   // each row's pool has its own page order
         pl.page_table = up(table);
-        const int64_t nkv = 900 + 641 * r + (r % 2) * 3;
+        const int64_t nkv = 900 + 641 * (r % 6) + (r % 2) * 3;
         const int64_t w = k::qsa_selection_width(nkv, s);
         std::vector<int32_t> all((size_t) nkv);
         for (int64_t c = 0; c < nkv; ++c) all[c] = (int32_t) c;
@@ -252,15 +252,262 @@ void gdn_case(const std::vector<int>& ntok, bool commit) {
     std::snprintf(name, sizeof name, "gdn_step_norm_groups %s, groups of %s rows", commit ? "commit" : "window", rows);
     report(name, same);
 }
+// Grouped conv must match the same per-slot calls, including self-commit history writes.
+void conv_case(const std::vector<int>& ntok, bool commit) {
+    constexpr int C = 512, QH = 2;
+    int T = 0;
+    for (int n : ntok) T += n;
+    std::mt19937 rng(91 + T + (int) ntok.size() + commit);
+    std::normal_distribution<float> nd(0.f, 0.2f);
+    std::vector<float> qkv((size_t) T * C), w((size_t) C * 4);
+    for (float& v : qkv) v = nd(rng);
+    for (float& v : w) v = nd(rng);
+    const float* dq = up(qkv); const float* dw = up(w);
+    float *out = nullptr, *ref = nullptr;
+    ck(cudaMalloc(&out, (size_t) T * C * sizeof(float)), "conv out");
+    ck(cudaMalloc(&ref, (size_t) T * C * sizeof(float)), "conv ref");
+    k::GdnConvGroups groups;
+    std::vector<float*> original, ref_hist;
+    int first = 0;
+    for (int n : ntok) {
+        std::vector<float> hist((size_t) C * 3);
+        for (float& v : hist) v = nd(rng);
+        groups.conv[groups.n] = up(hist);
+        ref_hist.push_back(up(hist));
+        original.push_back(up(hist));
+        groups.first[groups.n] = first;
+        groups.ntok[groups.n++] = n;
+        first += n;
+    }
+    k::gdn_conv_l2_groups(groups, dq, dw, out, C, QH, 1e-6f, commit, nullptr);
+    for (int i = 0; i < groups.n; ++i) {
+        const int f = groups.first[i];
+        k::gdn_conv_l2_multi(ref_hist[i], dq + (size_t) f * C, dw, ref + (size_t) f * C,
+                             C, QH, 1e-6f, groups.ntok[i], nullptr, 0, commit);
+    }
+    ck(cudaDeviceSynchronize(), "conv sync");
+    const auto a = down(out, (size_t) T * C), b = down(ref, (size_t) T * C);
+    bool same = std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    for (int i = 0; i < groups.n; ++i) {
+        const auto x = down(groups.conv[i], (size_t) C * 3), y = down(ref_hist[i], (size_t) C * 3);
+        same = same && std::memcmp(x.data(), y.data(), x.size() * sizeof(float)) == 0;
+        if (!commit) {
+            const auto z = down(original[i], (size_t) C * 3);
+            same = same && std::memcmp(x.data(), z.data(), x.size() * sizeof(float)) == 0;
+        }
+        cudaFree(groups.conv[i]); cudaFree(ref_hist[i]); cudaFree(original[i]);
+    }
+    cudaFree((void*) dq); cudaFree((void*) dw); cudaFree(out); cudaFree(ref);
+    char name[96];
+    std::snprintf(name, sizeof name, "gdn_conv_l2_groups: %d groups, %d rows, commit=%d", groups.n, T, (int) commit);
+    report(name, same);
+}
+
+// Exercise the resident planner, hits, and tail-renormalization across supported window sizes.
+template <int T> void plan_case() {
+    constexpr int K = 10, N = T * K, NE = 64;
+    const int cap = N, ptr_off = ((4 + (cap + 1) + 2 * cap) + 1) & ~1;
+    const size_t words = (size_t) ptr_off + 5 * cap + 16;
+    std::vector<int32_t> ids(N), res(NE);
+    for (int i = 0; i < N; ++i) ids[i] = i % 17;
+    for (int i = 0; i < NE; ++i) res[i] = i;
+    const int32_t* d_ids = up(ids); const int32_t* d_res = up(res);
+    int32_t* plan = nullptr;
+    ck(cudaMalloc(&plan, words * sizeof(int32_t)), "plan32 alloc");
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(uintptr_t(0x40000000));
+    bool same = true;
+    for (int mode = 0; mode < 3; ++mode) {
+        for (int e = 0; e < NE; ++e) res[e] = (mode && e % 3 == 0) ? -1 : e;
+        ck(cudaMemcpy(const_cast<int32_t*>(d_res), res.data(), res.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "plan upload");
+        std::vector<int32_t> expected_dst, expected_tok, starts, experts;
+        for (int e = 0; e < 17; ++e) if (res[e] >= 0) {
+            experts.push_back(e); starts.push_back((int) expected_dst.size());
+            for (int i = 0; i < N; ++i) if (ids[i] == e) {
+                expected_dst.push_back(i); expected_tok.push_back(i / K);
+            }
+        }
+        const int entries = (int) expected_dst.size();
+        starts.push_back(entries);
+        ck(cudaMemset(plan, 0, words * sizeof(int32_t)), "plan clear");
+        if (mode == 2) k::resident_hits_plan(d_ids, N, K, d_res, NE, base, nullptr, 4096, plan, cap, nullptr);
+        else k::resident_plan(d_ids, N, K, d_res, NE, base, nullptr, 4096, plan, cap, nullptr, 0, nullptr, nullptr, mode == 1);
+        ck(cudaDeviceSynchronize(), "plan sync");
+        const auto p = down(plan, words);
+        same = same && p[0] == (int)experts.size() && p[1] == entries && p[2] == 0 &&
+               std::memcmp(p.data() + 4, starts.data(), starts.size() * sizeof(int32_t)) == 0 &&
+               std::memcmp(p.data() + 4 + cap + 1, expected_dst.data(), entries * sizeof(int32_t)) == 0 &&
+               std::memcmp(p.data() + 4 + 2 * cap + 1, expected_tok.data(), entries * sizeof(int32_t)) == 0 &&
+               p[(size_t) ptr_off + 4 * cap] == entries;
+        for (size_t e = 0; e < experts.size(); ++e) {
+            unsigned long long ptr = 0;
+            std::memcpy(&ptr, p.data() + ptr_off + 2 * e, sizeof ptr);
+            same = same && ptr == (unsigned long long) (uintptr_t) base + (unsigned long long) experts[e] * 4096;
+        }
+    }
+    // Repeated experts appear at fixed ranks; nonresident ranks 5..9 are dropped and the remainder renormalized.
+    for (int i = 0; i < N; ++i) ids[i] = i % K;
+    for (int e = 0; e < NE; ++e) res[e] = e < 5 ? e : -1;
+    ck(cudaMemcpy(const_cast<int32_t*>(d_ids), ids.data(), ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "tail ids");
+    ck(cudaMemcpy(const_cast<int32_t*>(d_res), res.data(), res.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "tail res");
+    std::vector<float> weights(N, 1.0f), expected(N);
+    for (int i = 0; i < N; ++i) expected[i] = i % K < 5 ? 2.0f : 0.0f;
+    float* d_weights = up(weights);
+    k::route_tail_renorm(d_ids, d_weights, d_res, T, K, NE, 5, nullptr);
+    ck(cudaDeviceSynchronize(), "tail sync");
+    const auto actual = down(d_weights, weights.size());
+    same = same && std::memcmp(actual.data(), expected.data(), expected.size() * sizeof(float)) == 0;
+    cudaFree(d_weights);
+    cudaFree((void*) d_ids); cudaFree((void*) d_res); cudaFree(plan);
+    char name[96];
+    std::snprintf(name, sizeof name, "resident plan / hits, %d rows x 10 experts", T);
+    report(name, same);
+}
+
+// Compare complete initialized plan buffers, including unwritten padding, and
+// independently validate the hot-first permutation against the input entries.
+void indexed_plan_case(int T, int K, bool mixed, bool hits, bool bench) {
+    const int N = T * K, NE = 256, cap = N;
+    const int ptr_off = ((4 + (cap + 1) + 2 * cap) + 1) & ~1;
+    const size_t words = (size_t)ptr_off + 5 * cap + 16;
+    std::vector<int32_t> ids(N), res(NE), initial(words, 0x35353535);
+    // Unique within a row, repeated and skewed across rows; first group is
+    // intentionally not necessarily the largest one.
+    for (int i = 0; i < N; ++i) {
+        const int row = i / K;
+        ids[i] = (i % K) + (row % 7 == 0 ? 71 : row % 5 == 0 ? 30 : 0);
+    }
+    for (int e = 0; e < NE; ++e) res[e] = mixed && e % 3 == 0 ? -1 : e;
+    const auto* d_ids = up(ids); const auto* d_res = up(res);
+    int32_t* plan = nullptr; ck(cudaMalloc(&plan, words * sizeof(int32_t)), "indexed plan alloc");
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(uintptr_t(0x40000000));
+    auto launch = [&] {
+        if (hits) k::resident_hits_plan(d_ids, N, K, d_res, NE, base, nullptr, 4096, plan, cap, nullptr);
+        else k::resident_plan(d_ids, N, K, d_res, NE, base, nullptr, 4096, plan, cap, nullptr, 0, nullptr, nullptr, mixed);
+    };
+    std::vector<int32_t> reference;
+    bool same = true, valid = true;
+    for (int mode = 0; mode <= 2; ++mode) {
+        const char* modes[] = {"0", "1", "2"};
+        setenv("STRATA_RESIDENT_PLAN_FAST", modes[mode], 1);
+        ck(cudaMemcpy(plan, initial.data(), words * sizeof(int32_t), cudaMemcpyHostToDevice), "indexed clear");
+        launch(); ck(cudaDeviceSynchronize(), "indexed sync");
+        auto p = down(plan, words);
+        if (mode == 0) reference = p;
+        if (mode == 1) same = (p == reference);
+        if (mode == 2) {
+            std::vector<std::vector<int>> expected(NE);
+            for (int i = 0; i < N; ++i) if (res[ids[i]] >= 0) expected[ids[i]].push_back(i);
+            int groups = 0, entries = 0, prev = N + 1, prev_first = -1;
+            std::vector<bool> seen(NE, false);
+            for (const auto& v : expected) { groups += !v.empty(); entries += (int)v.size(); }
+            valid = p[0] == groups && p[1] == entries && p[2] == 0 && p[4] == 0 &&
+                    p[4 + groups] == entries && p[ptr_off + 4 * cap] == entries;
+            for (int g = 0; valid && g < groups; ++g) {
+                unsigned long long ptr = 0;
+                std::memcpy(&ptr, p.data() + ptr_off + 2 * g, sizeof ptr);
+                if (ptr < uintptr_t(base) || (ptr - uintptr_t(base)) % 4096) { valid = false; break; }
+                const auto e = (ptr - uintptr_t(base)) / 4096;
+                if (e >= NE || seen[e]) { valid = false; break; }
+                seen[e] = true;
+                const int begin = p[4 + g], end = p[5 + g], count = end - begin;
+                if (begin < 0 || end > entries || count <= 0 || count > prev || count != (int)expected[e].size()) { valid = false; break; }
+                if (count == prev && expected[e][0] <= prev_first) valid = false;
+                prev = count; prev_first = expected[e][0];
+                for (int j = 0; j < count; ++j) {
+                    int i = expected[e][j];
+                    if (p[4 + cap + 1 + begin + j] != i || p[4 + 2 * cap + 1 + begin + j] != i / K) valid = false;
+                }
+            }
+        }
+        if (bench) {
+            cudaEvent_t a, b; ck(cudaEventCreate(&a), "event create"); ck(cudaEventCreate(&b), "event create");
+            for (int i = 0; i < 10; ++i) launch();
+            ck(cudaEventRecord(a), "event start");
+            for (int i = 0; i < 200; ++i) launch();
+            ck(cudaEventRecord(b), "event stop"); ck(cudaEventSynchronize(b), "event sync");
+            float ms = 0; ck(cudaEventElapsedTime(&ms, a, b), "event elapsed");
+            std::printf("plan bench T=%d K=%d mode=%d %.3f us\n", T, K, mode, ms * 1000 / 200);
+            cudaEventDestroy(a); cudaEventDestroy(b);
+        }
+    }
+    unsetenv("STRATA_RESIDENT_PLAN_FAST");
+    char name[128];
+    std::snprintf(name, sizeof name, "indexed plan T=%d K=%d mixed=%d hits=%d: mode 1 / mode 2", T, K, mixed, hits);
+    report(name, same && valid);
+    cudaFree((void*)d_ids); cudaFree((void*)d_res); cudaFree(plan);
+}
+
+// Exercise error publication, skip fallback, invalid IDs, arbitrary slot
+// offsets, and the expert-count fallback against the unchanged legacy path.
+void indexed_plan_boundaries() {
+    constexpr int K = 8;
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(uintptr_t(0x40000000));
+    bool same = true;
+    for (int scenario = 0; scenario < 10; ++scenario) {
+        if (scenario == 7 && k::kVerifyMaxT <= 64) continue;
+        const int N = scenario == 7 ? 1290 : 64, cap = N;
+        const int ptr_off = ((4 + cap + 1 + 2 * cap) + 1) & ~1;
+        const size_t words = ptr_off + 5 * cap + 16;
+        const int ne = scenario == 5 ? 257 : 256;
+        std::vector<int32_t> ids(N), res(ne), init(words, 0x35353535);
+        std::vector<unsigned long long> offsets(ne);
+        for (int e = 0; e < ne; ++e) { res[e] = e; offsets[e] = e * 6151ull; }
+        for (int i = 0; i < N; ++i) ids[i] = i % 19;
+        if (scenario < 4 || scenario >= 8) ids[9] = scenario & 1 ? ne : -1;
+        if (scenario == 4) res[ids[9]] = -1;
+        auto* di = up(ids); auto* dr = up(res); auto* doff = up(offsets);
+        int32_t* plan = nullptr; ck(cudaMalloc(&plan, words * sizeof(int32_t)), "boundary plan");
+        std::vector<uint32_t> marker(2, 0x12345678);
+        auto* signals = up(marker);
+        std::vector<int32_t> ref;
+        std::vector<uint32_t> refsignals;
+        for (int mode = 0; mode <= 2; ++mode) {
+            const char* modes[] = {"0", "1", "2"}; setenv("STRATA_RESIDENT_PLAN_FAST", modes[mode], 1);
+            ck(cudaMemcpy(plan, init.data(), words * sizeof(int32_t), cudaMemcpyHostToDevice), "boundary init");
+            ck(cudaMemcpy(signals, marker.data(), 2 * sizeof(uint32_t), cudaMemcpyHostToDevice), "boundary signals");
+            // Scenarios 0..4 force an error; 5 and 7 exercise dispatch
+            // fallback, and 6 checks successful nonuniform slot offsets.
+            uint32_t* skip = (scenario % 2 == 0) ? signals : nullptr;
+            if (scenario == 9)
+                k::resident_hits_plan(di, N, K, dr, ne, base, doff, 4096, plan, cap, nullptr);
+            else
+                k::resident_plan(di, N, K, dr, ne, base, doff, 4096, plan, cap, skip, 99, nullptr, signals + 1, scenario == 8);
+            ck(cudaDeviceSynchronize(), "boundary sync");
+            auto p = down(plan, words); auto s = down(signals, 2);
+            if (mode == 0) { ref = p; refsignals = s; }
+            else if (mode == 1 || (scenario != 6 && scenario < 8)) same = same && p == ref && s == refsignals;
+            if (scenario < 5) {
+                same = same && (skip ? s[0] == 0 && p == init && s[1] == marker[1] :
+                    p[0] == 0 && p[1] == 0 && p[2] == 0 && s[1] == 1);
+            }
+        }
+        cudaFree(di); cudaFree(dr); cudaFree(doff); cudaFree(plan); cudaFree(signals);
+    }
+    unsetenv("STRATA_RESIDENT_PLAN_FAST");
+    report("indexed plan invalid / missing / skip / slot offset / dispatch fallback", same);
+}
+
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--plan-bench") == 0) {
+        indexed_plan_case(64, 8, false, false, true);
+        indexed_plan_case(128, 8, false, false, true);
+        indexed_plan_case(128, 10, false, false, true);
+        return bad ? 1 : 0;
+    }
+    indexed_plan_boundaries();
+    for (int t : {1, 8, 32, 64, 128}) if (t <= k::kVerifyMaxT)
+        for (int k : {8, 10}) for (bool mixed : {false, true}) for (bool hits : {false, true})
+            indexed_plan_case(t, k, mixed, hits, false);
     std::printf("batch rows parity (#2234 kernels against the per-row launches)\n");
     for (int r : {1, 2, 4, 8}) scores_case(r);
     for (int r : {1, 3, 8}) {
         attn_case(r, true);
         attn_case(r, false);
     }
+    if (k::kAttnRowsMax >= 16) { attn_case(16, true); attn_case(16, false); }
     gdn_case({1}, false);
     gdn_case({1, 1, 1, 1}, false);
     gdn_case({2, 2, 2, 2}, false);
@@ -269,6 +516,33 @@ int main() {
     gdn_case({1}, true);
     gdn_case({1, 1, 1, 1}, true);
     gdn_case({1, 1, 1, 1, 1, 1, 1, 1}, true);
+    conv_case({1, 2, 1, 3, 1}, false);
+    conv_case({1, 1, 1, 1}, true);
+    if (k::kVerifyMaxT >= 16) {
+        gdn_case(std::vector<int>(16, 1), false);
+        gdn_case(std::vector<int>(16, 1), true);
+        conv_case(std::vector<int>(16, 1), false);
+        conv_case(std::vector<int>(16, 1), true);
+    }
+    if (k::kVerifyMaxT >= 32) {
+        gdn_case(std::vector<int>(32, 1), false);
+        gdn_case(std::vector<int>(32, 1), true);
+        conv_case(std::vector<int>(32, 1), false);
+        conv_case(std::vector<int>(32, 1), true);
+        plan_case<32>();
+    }
+    if (k::kVerifyMaxT >= 64) {
+        attn_case(64, true); attn_case(64, false);
+        gdn_case(std::vector<int>(64, 1), false); gdn_case(std::vector<int>(64, 1), true);
+        conv_case(std::vector<int>(64, 1), false); conv_case(std::vector<int>(64, 1), true);
+        plan_case<64>();
+    }
+    if (k::kVerifyMaxT >= 128) {
+        attn_case(128, true); attn_case(128, false);
+        gdn_case(std::vector<int>(128, 1), false); gdn_case(std::vector<int>(128, 1), true);
+        conv_case(std::vector<int>(128, 1), false); conv_case(std::vector<int>(128, 1), true);
+        plan_case<128>();
+    }
     std::printf("%s\n", bad ? "batch_rows_parity: FAILED" : "batch_rows_parity: ok");
     return bad ? 1 : 0;
 }

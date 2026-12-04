@@ -164,8 +164,8 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 // (position-major), float d[nb][CP] (each block's scale as the dots read it, __low2float of ds).
 constexpr int native_q8_1_il_cp(int ncols) { return ncols <= 2 ? 2 : ncols <= 4 ? 4 : 8; }
 std::size_t native_q8_1_il_bytes(int n_in, int ncols);
-// Writes the interleaved copy of 2..4 columns of plain q8_1 blocks (native_quantize_q8_1's, or a fused producer's)
-// to x_il (native_q8_1_il_bytes): the same values in the same bytes.
+// Writes interleaved copies of plain q8_1 blocks. More than 8 columns use consecutive banks of at most 8;
+// each bank occupies native_q8_1_il_bytes(n_in, bank_columns). Unsupported wide MMVQ calls use plain q8_1.
 /// native_quantize_q8_1 and native_q8_1_interleave in one launch (CUDA): the same bytes in both buffers.
 void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in, int ncols, void* stream);
 void native_q8_1_interleave(const void* x_q8_1, void* x_il, int n_in, int ncols, void* stream);

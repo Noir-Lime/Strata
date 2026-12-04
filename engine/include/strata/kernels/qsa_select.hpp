@@ -18,6 +18,7 @@
 #pragma once
 
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/window_limits.hpp"
 
 #include <cstdint>
 
@@ -48,8 +49,8 @@ bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead
 
 /// Slot-grouped block scores: contiguous queries of the same slot share one read of that slot's
 /// `pooled`/`dead` keys across all `ntok[g]` rows in a single launch (`grid = (256, ng)`), bitwise identical to
-/// per-query `qsa_block_scores`. Sized well under Ampere sm_86's 4 KB pass-by-value kernel parameter limit.
-inline constexpr int kScoreMaxGroups = 8;
+/// per-query `qsa_block_scores`. The host descriptor is chunked before CUDA kernel dispatch.
+inline constexpr int kScoreMaxGroups = kWindowMaxT;
 struct QsaScoreGroups {
     const float* pooled[kScoreMaxGroups] = {};
     const float* dead[kScoreMaxGroups] = {};
@@ -57,7 +58,7 @@ struct QsaScoreGroups {
     int ntok[kScoreMaxGroups] = {};
     int ng = 0;
 };
-static_assert(sizeof(QsaScoreGroups) <= 2048, "sm_86 4KB kernel param limit");
+static_assert(kScoreMaxGroups <= 128, "at most 128 host score groups");
 
 bool qsa_block_scores_slot_groups(const QsaScoreGroups& groups, const float* q_idx, const int32_t* steps,
                                   int64_t max_blocks, const QsaShapes& s, float* scores, void* stream);

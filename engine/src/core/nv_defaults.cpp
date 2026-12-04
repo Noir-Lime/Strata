@@ -9,6 +9,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace strata::core {
 
@@ -230,6 +231,80 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
     }
     return t;
 }
+
+#ifdef STRATA_Q4_OPT
+void apply_qwen4_fast_defaults(int major, int batch, bool batch_mtp, bool dflash2) {
+    const char* mode = std::getenv("STRATA_QWEN4_FAST");
+    if (major < 8 || (mode && (!std::strcmp(mode, "0") || !std::strcmp(mode, "off")))) return;
+    if (mode && std::strcmp(mode, "1") && std::strcmp(mode, "exact")) {
+        std::fprintf(stderr, "strata: unknown STRATA_QWEN4_FAST=%s; preset disabled\n", mode);
+        return;
+    }
+    const bool exact = mode && !std::strcmp(mode, "exact");
+    // DFlash2 can activate per-slot batch drafting after option parsing.
+    const bool turbo = !exact && batch >= 16 && !batch_mtp && !dflash2;
+    // Set only missing values: a user's explicit setting, including 0 or empty, wins.
+    auto put = [](const char* key, const char* value) {
+        if (std::getenv(key)) return;
+#if defined(_WIN32)
+        _putenv_s(key, value);
+#else
+        setenv(key, value, 0);
+#endif
+    };
+    const char* const universal[] = {
+        "STRATA_HC_Q8_T16", "STRATA_HC_Q8_UP_STAGE", "STRATA_HC_Q8_UP_OPT",
+        "STRATA_GDN_AB_TILED", "STRATA_DENSE_I8_TC_CPASYNC", "STRATA_DENSE_STACK",
+        "STRATA_MMVF_ROWS", "STRATA_MMVF_ROWS1_256", "STRATA_ROUTER_WIDE", "STRATA_NVFP4_DOWN_SUB8",
+        "STRATA_NVFP4_GU_SUB16", "STRATA_NVFP4_LDS_NT8", "STRATA_NVFP4_SCALE_LUT", "STRATA_QSA_ATTN_BATCH24",
+        "STRATA_QSA_ATTN_BATCH64", "STRATA_QSA_SCORE_GRID32", "STRATA_QSA_ROWS", "STRATA_DF_PLE",
+        "STRATA_BATCH_FIXED_GRAPH",
+        "STRATA_BATCH_PLE_OVERLAP", "STRATA_BATCH_GDN_GROUPS", "STRATA_BATCH_SELF_COMMIT",
+        "STRATA_BATCH_QSA_STREAM_OPT", "STRATA_BATCH_SIDE_MIXER", "STRATA_BATCH_SLOT_RUNS", "STRATA_PIPED_CONCURRENT"
+    };
+    for (const char* key : universal) put(key, "1");
+    put("STRATA_HC_Q8_FAST", "2");
+    put("STRATA_DENSE_I8_TC_L2ACT", "auto");
+    put("STRATA_DENSE_I8_TC_MIN_OUT", "1024");
+    put("STRATA_RESIDENT_PLAN_FAST", "2");
+    if (!batch_mtp && !dflash2) put("STRATA_PIPED_LAUNCH_FIRST", "1");
+    if (batch > 0) {
+        put("STRATA_VHEAD_BITPLANE", "0");
+        put("STRATA_DF_PDL", "0");
+    } else if (major >= 12) put("STRATA_DF_PDL", "1");
+    if (!exact) {
+        put("STRATA_HC_Q8", "1");
+        put("STRATA_DENSE_I8_TC_SPLITK", "1");
+        put("STRATA_SELECT_F16", "1");
+        if (major >= 12) {
+            put("STRATA_PF_MXFP8", "1");
+            put("STRATA_PF_MXFP8_MOE", "1");
+            put("STRATA_PREFILL_NVFP4", "w4a4");
+        }
+    }
+    if (turbo) {
+        const char* const extra[] = {
+            "STRATA_HC_Q8_DOWN_STAGE", "STRATA_HC_Q8_T64", "STRATA_HC_Q8_T128", "STRATA_HC_Q8_SPLIT16",
+            "STRATA_PLE_CUBLAS_BF16", "STRATA_ROUTER_CUBLAS_BF16", "STRATA_IDX_CUBLAS_BF16"
+        };
+        for (const char* key : extra) put(key, "1");
+        // F16 slots require every one of these prerequisites; do not force a
+        // user's explicit opt-out into a configuration rejected by the verifier.
+        const auto enabled = [](const char* key) {
+            const char* v = std::getenv(key);
+            return v && *v && *v != '0';
+        };
+        const char* groups = std::getenv("STRATA_BATCH_GDN_GROUPS");
+        if (groups && std::atoi(groups) != 0 && enabled("STRATA_BATCH_SELF_COMMIT")) {
+            put("STRATA_GDN_DEFERRED", "1");
+            if (enabled("STRATA_GDN_DEFERRED")) put("STRATA_GDN_STATE_F16", "1");
+        }
+    }
+    std::fprintf(stderr, "strata: qwen4-fast defaults applied (mode=%s, batch=%d)\n",
+                 turbo ? "turbo" : (exact ? "exact" : "default"), batch);
+}
+#endif
+
 
 std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_vram_bytes) {
     const int cc = strata::cc_of(major, minor);

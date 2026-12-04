@@ -22,6 +22,7 @@
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/core/geometry.hpp"
 
 #include <cuda_runtime.h>
 
@@ -278,7 +279,8 @@ int scalar_activation_contract() {
 int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const uint16_t* d_up,
                            const uint16_t* d_inject, float eps) {
     using namespace strata::kernels;
-    constexpr int N = 2560, HC = 4, LR = 320, D = N * HC, T = kFusedGrMaxT;
+    constexpr int N = strata::core::kCompiledGeometry.n_embd, HC = strata::core::kCompiledGeometry.hc,
+                  LR = strata::core::kCompiledGeometry.hc_lr, D = N * HC, T = kFusedGrWideT;
     std::mt19937 rng(0x6f8a);
     std::normal_distribution<float> normal(0.0f, 0.3f);
     std::vector<float> r((size_t) T * D), bo((size_t) T * N), inj((size_t) T * HC);
@@ -414,7 +416,7 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
 
 
     // S26 STRATA_QFUSE: the read's own q8_1 image of `mixed` must be the bytes native_quantize_q8_1 writes from it -
-    // for every T (1..8), directly and through a captured graph replayed twice (the group counters must reset)
+    // for every T up to the compiled wide limit, directly and through a captured graph replayed twice.
     {
         uint8_t *d_q = nullptr, *d_ref = nullptr;
         unsigned* d_cnt = nullptr;
@@ -456,13 +458,12 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
                 }
             }
         }
-        std::printf("  fused GR read + q8_1 (STRATA_QFUSE), T 1..8, direct and graph replays: %s\n", qbad ? "FAIL" : "pass");
+        std::printf("  fused GR read + q8_1 (STRATA_QFUSE), T 1..%d, direct and graph replays: %s\n", T, qbad ? "FAIL" : "pass");
         bad += qbad;
 
-        // D1: STRATA_HC_Q8=1 (q8_down, q8_up, and q8_inject with w_inject == nullptr) + STRATA_TSUM=0 vs 1 bitwise parity
-        // (PR #3225). Note: launch_q8_t (fused_gr.cu) reads STRATA_TSUM once per process and T, so in one gr_parity run both
-        // halves of the STRATA_TSUM pair take the setting of the first read; what this block checks is the Q8_0 read and
-        // q8_inject against the q8_1 reference and against w_inject, for T 1..8.
+        // Compare Q8 down row-group sizes and TC up widths bitwise, including q8_1, both injection
+        // formats and pending-write on/off. The wide build also exercises the two-slice T=9..16 path.
+        // STRATA_TSUM is cached per process and T; these arms do not establish TSUM=0 versus 1 parity.
         uint8_t *d_qd = nullptr, *d_qu = nullptr, *d_qi = nullptr;
         check(cudaMalloc(&d_qd, (size_t) (LR * D / 32) * 34), "q8_down alloc");
         check(cudaMalloc(&d_qu, (size_t) (D * LR / 32) * 34), "q8_up alloc");
@@ -481,24 +482,48 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
             else unsetenv("STRATA_TSUM");
 #endif
         };
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
+        cudaDeviceProp q8_prop{};
+        int q8_dev = 0;
+        check(cudaGetDevice(&q8_dev), "q8 device");
+        check(cudaGetDeviceProperties(&q8_prop, q8_dev), "q8 properties");
+        const char* tc_env = std::getenv("STRATA_HC_Q8_TC");
+        const bool compare_tc = q8_prop.major >= 8 && (!tc_env || std::atoi(tc_env) != 0);
+        const bool compare_down = compare_tc && (!tc_env || std::atoi(tc_env) < 2);
+#else
+        const bool compare_tc = false;
+        const bool compare_down = false;
+#endif
+        if (!compare_tc) std::printf("  Q8 TC parity: skipped (INT8 Tensor Core path unavailable or disabled)\n");
         for (int tt = 1; tt <= T && !q8_bad; ++tt) {
-            for (int qinj = 0; qinj < 2 && !q8_bad; ++qinj) {
-                Snapshot snap_ts[2];
-                std::vector<uint8_t> qimg_ts[2];
-                for (int ts = 0; ts < 2; ++ts) {
-                    set_ts(ts ? "1" : "0");
+            for (int qinj = 0; qinj < 2 && !q8_bad; ++qinj)
+            for (int config = 0; config < ((tt == T && T > 16) ? 5 : 4) && !q8_bad; ++config) {
+                const bool apply = (config & 1) != 0, qfuse = (config & 2) != 0;
+                Snapshot snap_ts[12];
+                std::vector<uint8_t> qimg_ts[12];
+                const int base_arms = compare_down ? 6 : 2;
+                const int arms = compare_down && tt > 8 ? 2 * base_arms : base_arms;
+                for (int ts = 0; ts < arms; ++ts) {
+                    const int base = ts % base_arms;
+                    fused_gr_set_q8_t16(ts >= base_arms ? 1 : 0);
+                    set_ts((base & 1) ? "1" : "0");
+                    fused_gr_set_q8_fast(compare_down ? base / 2 : -1);
                     check(cudaMemcpyAsync(d_r, r.data(), r.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "q8 R");
                     check(cudaMemsetAsync(d_inj_out, 0x5a, (size_t) T * HC * sizeof(float), stream), "q8 inj poison");
+                    check(cudaMemsetAsync(d_r_out, 0x5a, r.size() * sizeof(float), stream), "q8 R_out poison");
                     check(cudaMemsetAsync(d_q, 0x5a, qbytes, stream), "q8 qimg poison");
                     std::vector<FusedGrArgs> qa(args.begin(), args.begin() + tt);
                     for (int t = 0; t < tt; ++t) {
+                        qa[t].apply = apply;
                         qa[t].q8_down = d_qd;
                         qa[t].q8_up = d_qu;
                         qa[t].w_inject = qinj ? nullptr : d_inject;
                         qa[t].q8_inject = qinj ? d_qi : nullptr;
-                        qa[t].q8_mixed = d_q + (size_t) t * (N / 32) * 36;
-                        qa[t].q8_cnt = d_cnt;
+                        qa[t].q8_mixed = qfuse ? d_q + (size_t) t * (N / 32) * 36 : nullptr;
+                        qa[t].q8_cnt = qfuse ? d_cnt : nullptr;
                     }
+                    // An intentionally non-strided output must reject the compact path and match sliced fallback.
+                    if (config == 4) std::swap(qa[tt - 1].mixed, qa[tt - 2].mixed);
                     const bool wrote = fused_gr_read_multi(qa.data(), tt, d_xn, stream);
                     strata::kernels::native_quantize_q8_1(d_mixed, d_ref, N, tt, stream);
                     check(cudaStreamSynchronize(stream), "q8 sync");
@@ -506,22 +531,191 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
                     qimg_ts[ts].resize((size_t) tt * (N / 32) * 36);
                     check(cudaMemcpy(qimg_ts[ts].data(), d_q, qimg_ts[ts].size(), cudaMemcpyDeviceToHost), "q8 qimg read");
                     check(cudaMemcpy(hr.data(), d_ref, qimg_ts[ts].size(), cudaMemcpyDeviceToHost), "q8 qref read");
-                    if (!wrote || std::memcmp(qimg_ts[ts].data(), hr.data(), qimg_ts[ts].size()) != 0) ++q8_bad;
+                    if (wrote != qfuse || (qfuse && std::memcmp(qimg_ts[ts].data(), hr.data(), qimg_ts[ts].size()) != 0)) ++q8_bad;
                     for (int i = 0; i < tt * HC; ++i)
                         if (!std::isfinite(snap_ts[ts].inject[i])) ++q8_bad;
                 }
-                if (std::memcmp(snap_ts[0].r_out.data(), snap_ts[1].r_out.data(), (size_t) tt * D * 4) != 0 ||
-                    std::memcmp(snap_ts[0].rs.data(), snap_ts[1].rs.data(), (size_t) tt * HC * 4) != 0 ||
-                    std::memcmp(snap_ts[0].inject.data(), snap_ts[1].inject.data(), (size_t) tt * HC * 4) != 0 ||
-                    std::memcmp(snap_ts[0].mixed.data(), snap_ts[1].mixed.data(), (size_t) tt * N * 4) != 0 ||
-                    std::memcmp(qimg_ts[0].data(), qimg_ts[1].data(), qimg_ts[0].size()) != 0) {
+                for (int arm = 1; arm < arms; ++arm)
+                if (std::memcmp(snap_ts[0].r_out.data(), snap_ts[arm].r_out.data(), (size_t) tt * D * 4) != 0 ||
+                    std::memcmp(snap_ts[0].rs.data(), snap_ts[arm].rs.data(), (size_t) tt * HC * 4) != 0 ||
+                    std::memcmp(snap_ts[0].inject.data(), snap_ts[arm].inject.data(), (size_t) tt * HC * 4) != 0 ||
+                    std::memcmp(snap_ts[0].mixed.data(), snap_ts[arm].mixed.data(), (size_t) tt * N * 4) != 0 ||
+                    std::memcmp(qimg_ts[0].data(), qimg_ts[arm].data(), qimg_ts[0].size()) != 0) {
+                    std::printf("  Q8 parity mismatch: T=%d injection=%s apply=%d qfuse=%d arm=%d\n",
+                                tt, qinj ? "q8" : "bf16", (int) apply, (int) qfuse, arm);
                     ++q8_bad;
                 }
             }
         }
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
+        if (compare_down && T > 8) {
+            const char* previous = std::getenv("STRATA_HC_Q8_DOWN_STAGE");
+            const bool had_previous = previous != nullptr;
+            const std::string saved = previous ? previous : "";
+            auto set_down_stage = [](const char* v) {
+#if defined(_WIN32)
+                _putenv_s("STRATA_HC_Q8_DOWN_STAGE", v ? v : "");
+#else
+                if (v) setenv("STRATA_HC_Q8_DOWN_STAGE", v, 1);
+                else unsetenv("STRATA_HC_Q8_DOWN_STAGE");
+#endif
+            };
+            std::vector<float> skew = r;
+            for (int t = 0; t < T; ++t)
+                for (int j = 0; j < N; ++j) skew[(size_t)t * D + 3 * N + j] *= 10.0f;
+            std::vector<int> staged_ts;
+            if (T <= 32) {
+                for (int tt = 9; tt <= T; ++tt) staged_ts.push_back(tt);
+            } else {
+                for (int tt : {9, 10, 15, 16, 17, 24, 31, 32, 33, 40, 48, 63, 64, 65, 72, 96, 97, 104, 127, 128})
+                    if (tt <= T) staged_ts.push_back(tt);
+            }
+            for (int tt : staged_ts) for (int inject = 0; inject < 3; ++inject)
+            for (int cfg = 0; cfg < 4; ++cfg) for (int graph = 0; graph < 2; ++graph) {
+                const bool apply = (cfg & 1) != 0, qfuse = (cfg & 2) != 0;
+                Snapshot out[2];
+                const int arms = 2;
+                for (int arm = 0; arm < arms; ++arm) {
+                    const bool staged = arm == arms - 1;
+                    set_down_stage(staged ? "1" : "0");
+                    fused_gr_set_q8_t16(1);
+                    fused_gr_set_q8_up_stage(0);
+                    check(cudaMemcpyAsync(d_r, skew.data(), skew.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "down-stage R");
+                    check(cudaMemsetAsync(d_lo, 0xff, (size_t)T * LR * sizeof(float), stream), "down-stage lo poison");
+                    check(cudaMemsetAsync(d_r_out, 0x5a, (size_t)T * D * sizeof(float), stream), "down-stage R_out poison");
+                    check(cudaMemsetAsync(d_q, 0x5a, qbytes, stream), "down-stage q8 poison");
+                    check(cudaMemsetAsync(d_cnt, 0, (N / 32) * sizeof(unsigned), stream), "down-stage counters");
+                    std::vector<FusedGrArgs> qa(args.begin(), args.begin() + tt);
+                    for (int t = 0; t < tt; ++t) {
+                        qa[t].apply = apply; qa[t].q8_down = d_qd; qa[t].q8_up = d_qu;
+                        qa[t].w_inject = inject == 1 ? d_inject : nullptr;
+                        qa[t].q8_inject = inject == 2 ? d_qi : nullptr;
+                        qa[t].q8_mixed = qfuse ? d_q + (size_t)t * (N / 32) * 36 : nullptr;
+                        qa[t].q8_cnt = qfuse ? d_cnt : nullptr;
+                    }
+                    cudaGraph_t g = nullptr; cudaGraphExec_t x = nullptr;
+                    if (graph) check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "down-stage capture");
+                    bool wrote = fused_gr_read_multi(qa.data(), tt, d_xn, stream);
+                    if (graph) {
+                        check(cudaStreamEndCapture(stream, &g), "down-stage capture end");
+                        check(cudaGraphInstantiate(&x, g, nullptr, nullptr, 0), "down-stage instantiate");
+                        check(cudaGraphLaunch(x, stream), "down-stage replay");
+                        check(cudaGraphLaunch(x, stream), "down-stage replay2");
+                    }
+                    check(cudaStreamSynchronize(stream), "down-stage sync");
+                    out[arm] = snapshot();
+                    if (wrote != qfuse) ++q8_bad;
+                    // Banks of <=8 rows (e.g. second bank of T=33..40) run the <=8 fast-down path, which does not populate a.lo when up_stage=0.
+                    const int rem32 = tt % 32;
+                    const int lo_rows = (tt > 8 && rem32 >= 1 && rem32 <= 8) ? (tt - rem32) : tt;
+                    if (staged) for (int i = 0; i < lo_rows * LR; ++i) if (!std::isfinite(out[arm].lo[i])) ++q8_bad;
+                    if (qfuse) {
+                        native_quantize_q8_1(d_mixed, d_ref, N, tt, stream);
+                        check(cudaStreamSynchronize(stream), "down-stage quant sync");
+                        const size_t bytes = (size_t)tt * (N / 32) * 36;
+                        std::vector<uint8_t> got(bytes), expected(bytes);
+                        check(cudaMemcpy(got.data(), d_q, bytes, cudaMemcpyDeviceToHost), "down-stage q image");
+                        check(cudaMemcpy(expected.data(), d_ref, bytes, cudaMemcpyDeviceToHost), "down-stage q ref");
+                        if (got != expected) ++q8_bad;
+                    }
+                    if (x) check(cudaGraphExecDestroy(x), "down-stage destroy exec");
+                    if (g) check(cudaGraphDestroy(g), "down-stage destroy graph");
+                }
+                const Snapshot& candidate = out[arms - 1];
+                for (int ref = 0; ref < arms - 1; ++ref) {
+                    double max_abs = 0.0, se = 0.0, ss = 0.0;
+                    for (int i = 0; i < tt * N; ++i) {
+                        const double v = candidate.mixed[i], r0 = out[ref].mixed[i];
+                        if (!std::isfinite(v) || !std::isfinite(r0)) { ++q8_bad; continue; }
+                        const double d = v - r0; max_abs = std::max(max_abs, std::fabs(d)); se += d*d; ss += r0*r0;
+                    }
+                    // A broad sanity bound catches missing per-stream normalization;
+                    // model-quality acceptance is a separate measured gate.
+                    if (ss > 1e-16 && std::sqrt(se / ss) > 0.10) ++q8_bad;
+                    std::printf("  staged down T=%d inj=%d apply=%d qfuse=%d graph=%d ref=%s max_abs=%.9g rel_rms=%.9g\n",
+                                tt, inject, (int)apply, (int)qfuse, graph, "fp32", max_abs, std::sqrt(se / std::max(ss, 1e-30)));
+                    double inj_max = 0.0, inj_se = 0.0, inj_ss = 0.0;
+                    if (std::memcmp(candidate.r_out.data(), out[ref].r_out.data(), (size_t)tt * D * sizeof(float))) ++q8_bad;
+                    for (int i = 0; i < tt * HC; ++i) {
+                        const double a0 = candidate.rs[i], b0 = out[ref].rs[i];
+                        if (!std::isfinite(a0) || !std::isfinite(b0) || std::fabs(a0 - b0) > 1e-5 * std::max(std::fabs(b0), 1e-10)) ++q8_bad;
+                        if (inject) {
+                            const double actual = candidate.inject[i], expected = out[ref].inject[i];
+                            if (!std::isfinite(actual) || !std::isfinite(expected)) { ++q8_bad; continue; }
+                            const double d = actual - expected;
+                            inj_max = std::max(inj_max, std::fabs(d)); inj_se += d*d; inj_ss += expected*expected;
+                        }
+                    }
+                    if (inject) std::printf("    injection max_abs=%.9g rel_rms=%.9g\n", inj_max, std::sqrt(inj_se / std::max(inj_ss, 1e-30)));
+                    if (inject && inj_ss > 1e-16 && std::sqrt(inj_se / inj_ss) > 0.10) ++q8_bad;
+                }
+            }
+            set_down_stage(had_previous ? saved.c_str() : nullptr);
+            check(cudaMemcpyAsync(d_r, r.data(), r.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "restore R after down-stage");
+        }
+#endif
+        if (compare_down) {
+            // Compare the two TC up paths with identical inputs, including graph replay and wide strided rows.
+            for (int tt : {1, 8, 16, 24, 32}) {
+                if (tt > T) continue;
+                for (int inject = 0; inject < 3; ++inject) for (int config = 0; config < 4; ++config)
+                for (int graph = 0; graph < 2; ++graph) {
+                    const bool apply = (config & 1) != 0, qfuse = (config & 2) != 0;
+                    Snapshot out[2]; std::vector<uint8_t> image[2];
+                    for (int stage = 0; stage < 2; ++stage) {
+                        fused_gr_set_q8_t16(tt > 8 ? 1 : 0);
+                        fused_gr_set_q8_fast(2);
+                        fused_gr_set_q8_up_stage(stage);
+                        check(cudaMemcpyAsync(d_r, r.data(), r.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "stage R");
+                        check(cudaMemsetAsync(d_r_out, 0x5a, (size_t) T * D * sizeof(float), stream), "stage R_out");
+                        check(cudaMemsetAsync(d_lo, 0x5a, (size_t) T * LR * sizeof(float), stream), "stage lo");
+                        check(cudaMemsetAsync(d_rs, 0x5a, (size_t) T * HC * sizeof(float), stream), "stage rs");
+                        check(cudaMemsetAsync(d_inj_out, 0x5a, (size_t) T * HC * sizeof(float), stream), "stage inject");
+                        check(cudaMemsetAsync(d_q, 0x5a, qbytes, stream), "stage q8");
+                        check(cudaMemsetAsync(d_cnt, 0, (N / 32) * sizeof(unsigned), stream), "stage counters");
+                        std::vector<FusedGrArgs> qa(args.begin(), args.begin() + tt);
+                        for (int t = 0; t < tt; ++t) {
+                            qa[t].apply = apply; qa[t].q8_down = d_qd; qa[t].q8_up = d_qu;
+                            qa[t].w_inject = inject == 1 ? d_inject : nullptr;
+                            qa[t].q8_inject = inject == 2 ? d_qi : nullptr;
+                            qa[t].q8_mixed = qfuse ? d_q + (size_t) t * (N / 32) * 36 : nullptr;
+                            qa[t].q8_cnt = qfuse ? d_cnt : nullptr;
+                        }
+                        cudaGraph_t g = nullptr; cudaGraphExec_t x = nullptr;
+                        if (graph) check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "stage graph begin");
+                        const bool wrote = fused_gr_read_multi(qa.data(), tt, d_xn, stream);
+                        if (graph) {
+                            check(cudaStreamEndCapture(stream, &g), "stage graph end");
+                            check(cudaGraphInstantiate(&x, g, nullptr, nullptr, 0), "stage graph instantiate");
+                            fused_gr_set_q8_up_stage(1 - stage); // replay keeps the captured path
+                            check(cudaGraphLaunch(x, stream), "stage graph replay");
+                            check(cudaGraphLaunch(x, stream), "stage graph replay 2");
+                        }
+                        check(cudaStreamSynchronize(stream), "stage sync");
+                        out[stage] = snapshot(); image[stage].resize((size_t) tt * (N / 32) * 36);
+                        check(cudaMemcpy(image[stage].data(), d_q, image[stage].size(), cudaMemcpyDeviceToHost), "stage q read");
+                        if (wrote != qfuse) ++q8_bad;
+                        if (x) check(cudaGraphExecDestroy(x), "stage graph exec destroy");
+                        if (g) check(cudaGraphDestroy(g), "stage graph destroy");
+                    }
+                    if (std::memcmp(out[0].r_out.data(), out[1].r_out.data(), (size_t) tt * D * 4) ||
+                        std::memcmp(out[0].lo.data(), out[1].lo.data(), (size_t) tt * LR * 4) ||
+                        std::memcmp(out[0].rs.data(), out[1].rs.data(), (size_t) tt * HC * 4) ||
+                        std::memcmp(out[0].inject.data(), out[1].inject.data(), (size_t) tt * HC * 4) ||
+                        std::memcmp(out[0].mixed.data(), out[1].mixed.data(), (size_t) tt * N * 4) || image[0] != image[1]) {
+                        std::printf("  Q8 staged mismatch: T=%d inject=%d apply=%d qfuse=%d graph=%d\n", tt, inject, (int) apply, (int) qfuse, graph);
+                        ++q8_bad;
+                    }
+                }
+            }
+            fused_gr_set_q8_up_stage(-1);
+        }
+
+        fused_gr_set_q8_fast(-1);
+        fused_gr_set_q8_t16(-1);
         set_ts(prev_ts ? saved_ts.c_str() : nullptr);
         cudaFree(d_qd); cudaFree(d_qu); cudaFree(d_qi);
-        std::printf("  fused GR Q8_0 multi (STRATA_HC_Q8 + q8_inject + STRATA_TSUM), T 1..8: %s\n", q8_bad ? "FAIL" : "pass");
+        std::printf("  fused GR Q8_0 multi (%s), T 1..%d: %s\n", compare_down ? "down RPW 4/1/2, sliced/wide above T8, with q8_1" : compare_tc ? "TC up, with q8_1" : "q8_inject", T, q8_bad ? "FAIL" : "pass");
         bad += q8_bad;
 #if (defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)) && !defined(STRATA_HIP_GFX906)
         // Counter-free q8_mixed path (q8_cnt == nullptr, used by MTP when STRATA_QFUSE_HC_LOCAL=1 on wave32 HIP where
@@ -740,19 +934,386 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
     return bad;
 }
 
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
+int split_finalize_parity() {
+    using namespace strata::kernels;
+    constexpr int LR = strata::core::kCompiledGeometry.hc_lr, HC = strata::core::kCompiledGeometry.hc, T = 128;
+    int dev = 0; cudaDeviceProp prop{};
+    check(cudaGetDevice(&dev), "split parity device");
+    check(cudaGetDeviceProperties(&prop, dev), "split parity properties");
+    if (prop.major < 8) { std::printf("  split finalize parity skipped (sm<80)\n"); return 0; }
+    auto alloc = [](size_t bytes) { void* p = nullptr; check(cudaMalloc(&p, bytes), "split parity alloc"); return p; };
+    auto* partial = (float*) alloc((size_t)16 * T * LR * sizeof(float));
+    auto* partial_banked = (float*) alloc((size_t)16 * T * LR * sizeof(float));
+    auto* inj = (float*) alloc((size_t)T * HC * sizeof(float));
+    auto* scratch = (float*) alloc((size_t)T * LR * sizeof(float));
+    FusedGrArgs* da[2]; float *lo[2], *inject[2], *scale[2]; int8_t* q[2];
+    for (int k = 0; k < 2; ++k) {
+        da[k] = (FusedGrArgs*)alloc(T * sizeof(FusedGrArgs));
+        lo[k] = (float*)alloc((size_t)T * LR * sizeof(float));
+        inject[k] = (float*)alloc((size_t)T * HC * sizeof(float));
+        scale[k] = (float*)alloc((size_t)T * (LR / 32) * sizeof(float));
+        q[k] = (int8_t*)alloc((size_t)T * LR);
+    }
+    std::mt19937 rng(0x59611); std::uniform_real_distribution<float> dist(-4.0f, 4.0f);
+    std::vector<float> inputs((size_t)16 * T * LR), injections((size_t)T * HC);
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        inputs[i] = i % 37 == 0 ? 4096.0f : (i % 37 == 1 ? -4096.0f : dist(rng));
+    }
+    for (auto& v : injections) v = dist(rng);
+    check(cudaMemcpy(partial, inputs.data(), inputs.size() * sizeof(float), cudaMemcpyHostToDevice), "split input");
+    check(cudaMemcpy(inj, injections.data(), injections.size() * sizeof(float), cudaMemcpyHostToDevice), "split injection");
+    int bad = 0;
+    for (int n : {9, 17, 31, 32, 33, 40, 41, 48, 63, 64, 65, 96, 127, 128}) for (int parts : {2, 4, 8, 10, 16}) for (int bank : {28, 32}) {
+        std::vector<float> banked((size_t)parts * n * LR);
+        for (int first = 0; first < n; first += bank) {
+            const int bt = std::min(bank, n - first);
+            for (int p = 0; p < parts; ++p)
+                for (int t = 0; t < bt; ++t)
+                    std::copy_n(inputs.data() + ((size_t)p * n + first + t) * LR, LR,
+                                banked.data() + ((size_t)first * parts + (size_t)p * bt + t) * LR);
+        }
+        check(cudaMemcpy(partial_banked, banked.data(), banked.size() * sizeof(float), cudaMemcpyHostToDevice), "split bank input");
+        for (int k = 0; k < 2; ++k) {
+            std::vector<FusedGrArgs> a(n);
+            for (int t = 0; t < n; ++t) {
+                a[t].lo = lo[k] + (size_t)t * LR; a[t].inject_out = inject[k] + (size_t)t * HC;
+                a[t].w_inject = reinterpret_cast<const uint16_t*>(partial); // non-null; finalize tests only presence
+            }
+            check(cudaMemcpy(da[k], a.data(), a.size() * sizeof(FusedGrArgs), cudaMemcpyHostToDevice), "split args");
+            if (!fused_gr_test_split_finalize(da[k], n, k == 1 ? partial_banked : partial, parts, inj, scratch, q[k], scale[k], k == 1, nullptr, bank)) {
+                std::printf("  split finalize launch failed n=%d parts=%d\n", n, parts); ++bad;
+            }
+        }
+        check(cudaDeviceSynchronize(), "split finalize sync");
+        auto equal = [&](const void* x, const void* y, size_t bytes) {
+            std::vector<uint8_t> a(bytes), b(bytes);
+            check(cudaMemcpy(a.data(), x, bytes, cudaMemcpyDeviceToHost), "split result A");
+            check(cudaMemcpy(b.data(), y, bytes, cudaMemcpyDeviceToHost), "split result B");
+            return a == b;
+        };
+        if (!equal(lo[0], lo[1], (size_t)n * LR * sizeof(float)) ||
+            !equal(inject[0], inject[1], (size_t)n * HC * sizeof(float)) ||
+            !equal(q[0], q[1], (size_t)n * LR) ||
+            !equal(scale[0], scale[1], (size_t)n * (LR / 32) * sizeof(float))) {
+            std::printf("  split finalize differs n=%d parts=%d bank=%d\n", n, parts, bank); ++bad;
+        }
+    }
+    for (int k = 0; k < 2; ++k) { cudaFree(da[k]); cudaFree(lo[k]); cudaFree(inject[k]); cudaFree(scale[k]); cudaFree(q[k]); }
+    cudaFree(partial); cudaFree(partial_banked); cudaFree(inj); cudaFree(scratch);
+    std::printf("  split finalize banks 28/32 through 128, parts 2/4/8/10/16: %s (%d differences)\n", bad ? "FAIL" : "pass", bad);
+    return bad;
+}
+
+int bank64_parity(const float* norm, const uint16_t* down, const uint16_t* up, const uint16_t* inject_w, float eps, bool bench_only = false) {
+    using namespace strata::kernels;
+    constexpr int N = strata::core::kCompiledGeometry.n_embd, HC = strata::core::kCompiledGeometry.hc,
+                  LR = strata::core::kCompiledGeometry.hc_lr, D = N * HC, T = 128;
+    auto alloc = [](size_t bytes) { void* p = nullptr; check(cudaMalloc(&p, bytes), "bank64 alloc"); return p; };
+    float* r = (float*)alloc((size_t)T * D * 4), *ro = (float*)alloc((size_t)T * D * 4);
+    float* bo = (float*)alloc((size_t)T * N * 4), *prev = (float*)alloc((size_t)T * HC * 4);
+    float* lo = (float*)alloc((size_t)T * LR * 4), *rs = (float*)alloc((size_t)T * HC * 4);
+    float* inj = (float*)alloc((size_t)T * HC * 4), *mixed = (float*)alloc((size_t)T * N * 4);
+    float* scratch = (float*)alloc((size_t)T * D * 4);
+    const size_t qb = (size_t)T * (N / 32) * 36;
+    auto* q = (uint8_t*)alloc(qb); auto* cnt = (unsigned*)alloc((N / 32) * sizeof(unsigned));
+    auto* qref = (uint8_t*)alloc(qb);
+    auto* qd = (uint8_t*)alloc((size_t)LR * (D / 32) * 34);
+    auto* qu = (uint8_t*)alloc((size_t)D * (LR / 32) * 34);
+    auto* qi = (uint8_t*)alloc((size_t)HC * (D / 32) * 34);
+    cudaStream_t s = nullptr; check(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "bank64 stream");
+    std::mt19937 rng(6451); std::normal_distribution<float> dist(0.0f, 0.3f);
+    std::vector<float> hr((size_t)T * D), hb((size_t)T * N), hp((size_t)T * HC);
+    for (auto& x : hr) x = dist(rng); for (auto& x : hb) x = dist(rng); for (auto& x : hp) x = dist(rng);
+    check(cudaMemcpy(r, hr.data(), hr.size() * 4, cudaMemcpyHostToDevice), "bank64 R");
+    check(cudaMemcpy(bo, hb.data(), hb.size() * 4, cudaMemcpyHostToDevice), "bank64 bo");
+    check(cudaMemcpy(prev, hp.data(), hp.size() * 4, cudaMemcpyHostToDevice), "bank64 prev");
+    fused_gr_quantize_q8_0(down, qd, (int64_t)LR * D / 32, s);
+    fused_gr_quantize_q8_0(up, qu, (int64_t)D * LR / 32, s);
+    fused_gr_quantize_q8_0(inject_w, qi, (int64_t)HC * D / 32, s);
+    check(cudaStreamSynchronize(s), "bank64 weight setup");
+    int bad = 0;
+    int device = 0; cudaDeviceProp prop{};
+    check(cudaGetDevice(&device), "bank64 device"); check(cudaGetDeviceProperties(&prop, device), "bank64 properties");
+    const char* tc_env = std::getenv("STRATA_HC_Q8_TC");
+    const bool wide_stage_available = kFusedGrWideT >= 32 && prop.major >= 8 && (!tc_env || !*tc_env || std::atoi(tc_env) == 1);
+    fused_gr_set_q8_t16(1);
+    fused_gr_set_q8_up_stage(1);
+    for (int n : {32, 33, 48, 64, 65, 96, 127, 128}) for (int quant = 0; quant < 2; ++quant)
+    for (int inject = 0; inject < 3; ++inject) for (int stage = 0; stage < 2; ++stage) for (int apply = 0; apply < 2; ++apply)
+    for (int qfuse = 0; qfuse < 2; ++qfuse) for (int graph = 0; graph < 2; ++graph) for (int inplace = 0; inplace < 2; ++inplace) {
+        if (n > 64 && kWindowMaxT < 128) continue;
+        if (bench_only && ((n != 64 && n != 128) || !quant || inject != 0 || !stage || !apply || !qfuse || !graph || inplace)) continue;
+#if defined(_WIN32)
+        _putenv_s("STRATA_HC_Q8_DOWN_STAGE", stage ? "1" : "0");
+#else
+        setenv("STRATA_HC_Q8_DOWN_STAGE", stage ? "1" : "0", 1);
+#endif
+        std::vector<FusedGrArgs> a(n);
+        for (int i = 0; i < n; ++i) {
+            a[i].R = r + (size_t)i * D; a[i].R_out = (inplace ? r : ro) + (size_t)i * D; a[i].apply = apply;
+            a[i].bo_prev = bo + (size_t)i * N; a[i].inj_prev = prev + (size_t)i * HC;
+            a[i].w_norm = norm; a[i].w_down = down; a[i].w_up = up;
+            a[i].w_inject = inject == 1 ? inject_w : nullptr; a[i].q8_inject = inject == 2 ? qi : nullptr; a[i].eps = eps;
+            a[i].lo = lo + (size_t)i * LR; a[i].rs = rs + (size_t)i * HC;
+            a[i].inject_out = inj + (size_t)i * HC; a[i].mixed = mixed + (size_t)i * N;
+            a[i].q8_down = quant ? qd : nullptr; a[i].q8_up = quant ? qu : nullptr;
+            a[i].q8_mixed = qfuse ? q + (size_t)i * (N / 32) * 36 : nullptr; a[i].q8_cnt = qfuse ? cnt : nullptr;
+        }
+        std::vector<uint8_t> result[6]; bool wrote[6] = {};
+        for (int arm = 0; arm < 6; ++arm) {
+            if (bench_only && arm == 1) continue;
+#if defined(_WIN32)
+            _putenv_s("STRATA_HC_Q8_T64", arm == 1 ? "0" : "1");
+            _putenv_s("STRATA_HC_Q8_UP_OPT", (arm == 2 || arm == 4) ? "1" : "0");
+            _putenv_s("STRATA_HC_Q8_T128", arm >= 3 ? "1" : "0");
+            _putenv_s("STRATA_HC_Q8_SPLIT16", arm == 5 ? "1" : "0");
+#else
+            setenv("STRATA_HC_Q8_T64", arm == 1 ? "0" : "1", 1);
+            setenv("STRATA_HC_Q8_UP_OPT", (arm == 2 || arm == 4) ? "1" : "0", 1);
+            setenv("STRATA_HC_Q8_T128", arm >= 3 ? "1" : "0", 1);
+            setenv("STRATA_HC_Q8_SPLIT16", arm == 5 ? "1" : "0", 1);
+#endif
+            check(cudaMemcpyAsync(r, hr.data(), (size_t)n * D * sizeof(float), cudaMemcpyHostToDevice, s), "bank64 restore R");
+            check(cudaMemsetAsync(ro, 0x5a, (size_t)n * D * 4, s), "bank64 R_out poison");
+            check(cudaMemsetAsync(lo, 0xff, (size_t)n * LR * 4, s), "bank64 lo poison");
+            check(cudaMemsetAsync(rs, 0x5a, (size_t)n * HC * 4, s), "bank64 rs poison");
+            check(cudaMemsetAsync(inj, 0x5a, (size_t)n * HC * 4, s), "bank64 injection poison");
+            check(cudaMemsetAsync(mixed, 0xff, (size_t)n * N * sizeof(float), s), "bank64 mixed poison");
+            check(cudaMemsetAsync(q, 0x5a, qb, s), "bank64 q poison");
+            check(cudaMemsetAsync(cnt, 0, (N / 32) * sizeof(unsigned), s), "bank64 counter reset");
+            cudaGraph_t g = nullptr; cudaGraphExec_t x = nullptr;
+            if (graph) check(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "bank64 capture");
+            if (arm != 1) wrote[arm] = fused_gr_read_multi(a.data(), n, scratch, s);
+            else {
+                wrote[arm] = true;
+                const int bank = kFusedGrWideT < 32 ? kFusedGrWideT : 32;
+                for (int first = 0; first < n; first += bank) {
+                    const int count = std::min(bank, n - first);
+                    const bool w = fused_gr_read_multi(a.data() + first, count, scratch + (size_t)first * D, s);
+                    wrote[arm] = wrote[arm] && w;
+                }
+            }
+            if (graph) {
+                check(cudaStreamEndCapture(s, &g), "bank64 capture end");
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11040
+                const char* split_env = std::getenv("STRATA_DENSE_I8_TC_SPLITK");
+                if (arm != 1 && stage && quant && wide_stage_available && kFusedGrWideT >= 64 &&
+                    ((arm >= 3 && n > 64) || (split_env && std::atoi(split_env) != 0))) {
+                    size_t count = 0;
+                    check(cudaGraphGetNodes(g, nullptr, &count), "bank64 graph node count");
+                    std::vector<cudaGraphNode_t> nodes(count);
+                    check(cudaGraphGetNodes(g, nodes.data(), &count), "bank64 graph nodes");
+                    bool saw_16_part_grid = false;
+                    for (auto node : nodes) {
+                        cudaGraphNodeType type;
+                        check(cudaGraphNodeGetType(node, &type), "bank64 graph node type");
+                        if (type == cudaGraphNodeTypeKernel) {
+                            cudaKernelNodeParams kp{};
+                            check(cudaGraphKernelNodeGetParams(node, &kp), "bank64 graph kernel params");
+                            if (kp.gridDim.x == (unsigned)((LR + 15) / 16) && kp.gridDim.y == 16) saw_16_part_grid = true;
+                        }
+                        if (type == cudaGraphNodeTypeMemAlloc || type == cudaGraphNodeTypeMemFree) {
+                            std::printf("  bank64 unexpected allocation/free node T=%d\n", n); ++bad;
+                        }
+                    }
+                    if (arm == 5 && n > 64 && D == 8192 && LR == 256 && bench_only)
+                        std::printf("  SPLIT16 producer-shaped grid: %s (inspect graph if ambiguous)\n", saw_16_part_grid ? "observed" : "not observed; fallback likely");
+                }
+#endif
+                check(cudaGraphInstantiate(&x, g, nullptr, nullptr, 0), "bank64 graph instantiate");
+                if (bench_only) {
+                    for (int k = 0; k < 5; ++k) check(cudaGraphLaunch(x, s), "hc bench warm");
+                    cudaEvent_t begin, end; check(cudaEventCreate(&begin), "hc bench begin event"); check(cudaEventCreate(&end), "hc bench end event");
+                    check(cudaEventRecord(begin, s), "hc bench start");
+                    for (int k = 0; k < 20; ++k) check(cudaGraphLaunch(x, s), "hc bench replay");
+                    check(cudaEventRecord(end, s), "hc bench stop"); check(cudaEventSynchronize(end), "hc bench event sync");
+                    float ms = 0; check(cudaEventElapsedTime(&ms, begin, end), "hc bench elapsed");
+                    const char* label = arm == 0 ? "T64 baseline" : arm == 2 ? "UP_OPT" : arm == 3 ? "T128" : arm == 4 ? "T128+UP_OPT" : "SPLIT16";
+                    std::printf("  --bench-hc T=%d %s %.6f ms/read (check split producer support)\n", n, label, ms / 20.0f);
+                    cudaEventDestroy(begin); cudaEventDestroy(end);
+                }
+                check(cudaGraphLaunch(x, s), "bank64 graph replay");
+                check(cudaGraphLaunch(x, s), "bank64 graph replay2");
+            }
+            check(cudaStreamSynchronize(s), "bank64 sync");
+            if (quant && wide_stage_available && qfuse && !wrote[arm]) {
+                std::printf("  bank64 Q8 path did not produce q8_mixed\n"); ++bad;
+            }
+            {
+                std::vector<float> values((size_t)n * N);
+                check(cudaMemcpy(values.data(), mixed, values.size() * sizeof(float), cudaMemcpyDeviceToHost), "bank64 mixed values");
+                for (float v : values) if (!std::isfinite(v)) { std::printf("  bank64 missing or non-finite mixed output\n"); ++bad; break; }
+            }
+            if (arm == 0 && quant && stage && wide_stage_available) {
+                std::vector<float> stage_lo((size_t)32 * LR);
+                check(cudaMemcpy(stage_lo.data(), lo, stage_lo.size() * sizeof(float), cudaMemcpyDeviceToHost), "bank64 staged lo");
+                for (float v : stage_lo) if (!std::isfinite(v)) { std::printf("  bank64 staged path did not write lo\n"); ++bad; break; }
+            }
+            if (qfuse && wrote[arm]) {
+                const int chunk = std::max(8, kWindowMaxT);
+                for (int first = 0; first < n; first += chunk) {
+                    const int count = std::min(chunk, n - first);
+                    native_quantize_q8_1(mixed + (size_t)first * N, qref + (size_t)first * (N / 32) * 36, N, count, s);
+                }
+                check(cudaStreamSynchronize(s), "bank64 standalone quantize");
+                const size_t bytes = (size_t)n * (N / 32) * 36;
+                std::vector<uint8_t> got(bytes), expected(bytes);
+                check(cudaMemcpy(got.data(), q, bytes, cudaMemcpyDeviceToHost), "bank64 q8 image");
+                check(cudaMemcpy(expected.data(), qref, bytes, cudaMemcpyDeviceToHost), "bank64 q8 expected");
+                if (got != expected) { std::printf("  bank64 q8 image differs from standalone\n"); ++bad; }
+            }
+            auto append = [&](const void* p, size_t bytes) {
+                const size_t off = result[arm].size(); result[arm].resize(off + bytes);
+                check(cudaMemcpy(result[arm].data() + off, p, bytes, cudaMemcpyDeviceToHost), "bank64 read");
+            };
+            append(inplace ? r : ro, (size_t)n * D * 4); append(lo, (size_t)n * LR * 4);
+            append(rs, (size_t)n * HC * 4); append(inj, (size_t)n * HC * 4);
+            append(mixed, (size_t)n * N * 4); append(q, (size_t)n * (N / 32) * 36);
+            if (x) check(cudaGraphExecDestroy(x), "bank64 destroy exec");
+            if (g) check(cudaGraphDestroy(g), "bank64 destroy graph");
+        }
+        if (bench_only) continue;
+        if (wrote[3] != wrote[4] || result[3] != result[4]) {
+            std::printf("  T128 UP_OPT bit mismatch T=%d quant=%d stage=%d apply=%d qfuse=%d graph=%d\n", n, quant, stage, apply, qfuse, graph);
+            ++bad;
+        }
+        if (n > 64 && quant && stage && wide_stage_available) for (int arm : {3, 5}) {
+            const size_t offset = (size_t)n * (D + LR + 2 * HC) * sizeof(float);
+            double se = 0.0, ss = 0.0, max_error = 0.0;
+            for (size_t i = 0; i < (size_t)n * N; ++i) {
+                float a0, b0;
+                std::memcpy(&a0, result[0].data() + offset + i * sizeof(float), sizeof(float));
+                std::memcpy(&b0, result[arm].data() + offset + i * sizeof(float), sizeof(float));
+                if (!std::isfinite(a0) || !std::isfinite(b0)) { ++bad; continue; }
+                const double d = (double)b0 - a0; se += d*d; ss += (double)a0*a0; max_error = std::max(max_error, std::fabs(d));
+            }
+            const double rel = std::sqrt(se / std::max(ss, 1e-30));
+            std::printf("  T128 arm=%d T=%d max_abs=%.9g rel_rms=%.9g\n", arm, n, max_error, rel);
+            if (rel > 0.10) ++bad;
+        }
+        if (wrote[0] != wrote[2] || result[0] != result[2]) {
+            std::printf("  UP_OPT bit mismatch T=%d quant=%d inject=%d stage=%d apply=%d qfuse=%d graph=%d\n", n, quant, inject, stage, apply, qfuse, graph);
+            ++bad;
+        }
+        const size_t float_bytes = (size_t)n * (D + LR + 2 * HC + N) * sizeof(float);
+        bool ok = wrote[0] == wrote[1];
+        double max_abs = 0.0;
+        for (size_t i = 0; i < float_bytes; i += sizeof(float)) {
+            if (std::memcmp(result[0].data() + i, result[1].data() + i, sizeof(float)) == 0) continue;
+            float a0, a1;
+            std::memcpy(&a0, result[0].data() + i, sizeof(float));
+            std::memcpy(&a1, result[1].data() + i, sizeof(float));
+            if (!std::isfinite(a0) || !std::isfinite(a1)) { ok = false; continue; }
+            max_abs = std::max(max_abs, std::fabs((double)a0 - a1));
+        }
+        if (max_abs > 1e-5) ok = false;
+        const char* split_env = std::getenv("STRATA_DENSE_I8_TC_SPLITK");
+        if (stage && quant && n >= 41 && wide_stage_available && kFusedGrWideT >= 64 &&
+            split_env && std::atoi(split_env) != 0 &&
+            result[0] != result[1]) {
+            std::printf("  banked split path differs bitwise at T=%d\n", n);
+            ok = false;
+        }
+        const bool q_same = std::memcmp(result[0].data() + float_bytes, result[1].data() + float_bytes,
+                                        result[0].size() - float_bytes) == 0;
+        if ((!qfuse || !wrote[0]) && !q_same) ok = false;
+        if (!ok) {
+            std::printf("  bank64 mismatch T=%d quant=%d inject=%d stage=%d apply=%d qfuse=%d graph=%d max_abs=%.9g q_same=%d\n", n, quant, inject, stage, apply, qfuse, graph, max_abs, (int)q_same); ++bad;
+        }
+    }
+#if defined(_WIN32)
+    _putenv_s("STRATA_HC_Q8_DOWN_STAGE", "0");
+    _putenv_s("STRATA_HC_Q8_T64", "0");
+    _putenv_s("STRATA_HC_Q8_UP_OPT", "0");
+    _putenv_s("STRATA_HC_Q8_T128", "0");
+    _putenv_s("STRATA_HC_Q8_SPLIT16", "0");
+#else
+    setenv("STRATA_HC_Q8_DOWN_STAGE", "0", 1);
+    setenv("STRATA_HC_Q8_T64", "0", 1);
+    setenv("STRATA_HC_Q8_UP_OPT", "0", 1);
+    setenv("STRATA_HC_Q8_T128", "0", 1);
+    setenv("STRATA_HC_Q8_SPLIT16", "0", 1);
+#endif
+    fused_gr_set_q8_t16(-1); fused_gr_set_q8_up_stage(-1);
+    check(cudaStreamDestroy(s), "bank64 stream destroy");
+    cudaFree(r); cudaFree(ro); cudaFree(bo); cudaFree(prev); cudaFree(lo); cudaFree(rs); cudaFree(inj); cudaFree(mixed);
+    cudaFree(scratch); cudaFree(q); cudaFree(qref); cudaFree(cnt); cudaFree(qd); cudaFree(qu); cudaFree(qi);
+    if (bench_only) std::printf("  --bench-hc finished (%d errors; no parity comparison)\n", bad);
+    else std::printf("  bank64 T=32/33/48/64/65/96/127/128 parity: %s (%d differences)\n", bad ? "FAIL" : "pass", bad);
+    return bad;
+}
+
+int bench_hc_only() {
+    using namespace strata::kernels;
+    constexpr int N = strata::core::kCompiledGeometry.n_embd, HC = strata::core::kCompiledGeometry.hc;
+    constexpr int LR = strata::core::kCompiledGeometry.hc_lr, D = N * HC;
+    if (kWindowMaxT < 128 || !fused_gr_supported(N, HC, LR)) {
+        std::fprintf(stderr, "--bench-hc requires the compiled HC geometry and T=128\n"); return 1;
+    }
+    std::mt19937 rng(731); std::normal_distribution<float> random(0.0f, 0.05f);
+    std::vector<float> norm(D); for (float& v : norm) v = 1.0f + random(rng);
+    auto weights = [&](size_t n) { std::vector<uint16_t> v(n); for (auto& x : v) x = bf16_bits(random(rng)); return v; };
+    const auto down = weights((size_t)LR * D), up = weights((size_t)D * LR), inj = weights((size_t)HC * D);
+    float* dn = nullptr; uint16_t *dd = nullptr, *du = nullptr, *di = nullptr;
+    check(cudaMalloc(&dn, norm.size() * sizeof(float)), "hc bench norm");
+    check(cudaMalloc(&dd, down.size() * sizeof(uint16_t)), "hc bench down");
+    check(cudaMalloc(&du, up.size() * sizeof(uint16_t)), "hc bench up");
+    check(cudaMalloc(&di, inj.size() * sizeof(uint16_t)), "hc bench injection");
+    check(cudaMemcpy(dn, norm.data(), norm.size() * sizeof(float), cudaMemcpyHostToDevice), "hc bench norm H2D");
+    check(cudaMemcpy(dd, down.data(), down.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "hc bench down H2D");
+    check(cudaMemcpy(du, up.data(), up.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "hc bench up H2D");
+    check(cudaMemcpy(di, inj.data(), inj.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "hc bench injection H2D");
+    const int bad = bank64_parity(dn, dd, du, di, 1e-6f, true);
+    cudaFree(dn); cudaFree(dd); cudaFree(du); cudaFree(di);
+    return bad ? 1 : 0;
+}
+
+#endif
+
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    // The staged-down checks below explicitly toggle this output-changing path;
+    // do not let an inherited setting alter the earlier bitwise baseline arms.
+#if defined(_WIN32)
+    _putenv_s("STRATA_HC_Q8_DOWN_STAGE", "0");
+    _putenv_s("STRATA_HC_Q8_T64", "0");
+    _putenv_s("STRATA_HC_Q8_UP_OPT", "0");
+    _putenv_s("STRATA_HC_Q8_T128", "0");
+    _putenv_s("STRATA_HC_Q8_SPLIT16", "0");
+#else
+    setenv("STRATA_HC_Q8_DOWN_STAGE", "0", 1);
+    setenv("STRATA_HC_Q8_T64", "0", 1);
+    setenv("STRATA_HC_Q8_UP_OPT", "0", 1);
+    setenv("STRATA_HC_Q8_T128", "0", 1);
+    setenv("STRATA_HC_Q8_SPLIT16", "0", 1);
+#endif
     // this test compares the default kernels bit for bit; the split read (a default on a 12.0 card since 0.2.7) is STRATA_GR_V3=1 below
 #if defined(_WIN32)
     if (std::getenv("STRATA_GR_V3") == nullptr) _putenv_s("STRATA_GR_V3", "0");
 #else
     if (std::getenv("STRATA_GR_V3") == nullptr) setenv("STRATA_GR_V3", "0", 1);
 #endif
-    bool selftest = false;
+    bool selftest = false, hc_bench = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--selftest") selftest = true;
-        else { std::fprintf(stderr, "usage: gr_parity [--selftest]\n"); return 2; }
+        else if (std::string(argv[i]) == "--bench-hc") hc_bench = true;
+        else { std::fprintf(stderr, "usage: gr_parity [--selftest] [--bench-hc]\n"); return 2; }
+    }
+    // Exercise the raw split path unless a caller explicitly requests its fallback.
+#if defined(_WIN32)
+    if (hc_bench || !std::getenv("STRATA_DENSE_I8_TC_SPLITK")) _putenv_s("STRATA_DENSE_I8_TC_SPLITK", "1");
+#else
+    setenv("STRATA_DENSE_I8_TC_SPLITK", "1", hc_bench ? 1 : 0);
+#endif
+    if (hc_bench) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
+        return bench_hc_only();
+#else
+        std::fprintf(stderr, "--bench-hc requires CUDA\n"); return 1;
+#endif
     }
 
     const long long n_embd = 256, hc = 4, hc_lr = 32;
@@ -1017,10 +1578,11 @@ int main(int argc, char** argv) {
                 streams_ok ? "yes" : "*** NO ***", worst_stream);
     if (!streams_ok) ++bad;
 
-    // ---- THE REAL DIMENSIONS. Exercise all activation/projection variants at n_embd=2560, hc=4, hc_lr=320.
+    // ---- THE COMPILED DIMENSIONS. Exercise all activation/projection variants for this engine.
     // Workspace sizing and every full weight row must agree with the model geometry.
     {
-        const long long rn = 2560, rhc = 4, rlr = 320, rdim = rhc * rn;
+        constexpr long long rn = strata::core::kCompiledGeometry.n_embd, rhc = strata::core::kCompiledGeometry.hc,
+                            rlr = strata::core::kCompiledGeometry.hc_lr, rdim = rhc * rn;
         std::mt19937 rrng(99);
         std::normal_distribution<float> rg(0.0f, 1.0f);
         auto rbf16 = [&](size_t n, float sigma) {
@@ -1076,11 +1638,15 @@ int main(int argc, char** argv) {
             reference(rR, rnorm, rdown, rup, rinj, eps, rn, rhc, rlr, precision, wm, wi);
             const double rm = rel_diff(wm, gm), ri = rel_diff(wi, gi);
             const bool ok = rm <= 1e-4 && ri <= 1e-4;
-            std::printf("\n  real dims 2560/4/320 %s %s (mixed %.3e, inject %.3e)\n",
+            std::printf("\n  real dims %lld/%lld/%lld %s %s (mixed %.3e, inject %.3e)\n", rn, rhc, rlr,
                         activation_mode_name(mode), ok ? "pass" : "*** FAIL ***", rm, ri);
             if (!ok) ++bad;
         }
         bad += fused_multi_lds_parity(dN, dD, dU, dJ, eps);
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
+        if (!hc_bench) bad += split_finalize_parity();
+        bad += bank64_parity(dN, dD, dU, dJ, eps, hc_bench);
+#endif
         select_activation_mode(0);
         cudaFree(rws_raw);
         cudaFree(dR); cudaFree(dN); cudaFree(dD); cudaFree(dU); cudaFree(dJ); cudaFree(dM); cudaFree(dI);

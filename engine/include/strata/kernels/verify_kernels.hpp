@@ -16,6 +16,7 @@
 
 #include "strata/kernels/window_limits.hpp"
 
+#include <cstddef>
 #include <cstdint>
 
 namespace strata::kernels {
@@ -35,6 +36,17 @@ inline constexpr int kVerifyLongT = kVerifyMaxT > kVerifyNarrowT ? kVerifyMaxT :
 /// `fused_gdn_conv_l2` per token.
 void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
                        int qk_heads, float eps, int n_tok, void* stream, int t_begin = 0, bool commit = false);
+
+/// Independent slot histories and their contiguous rows in one convolution launch.
+struct GdnConvGroups {
+    float* conv[kVerifyMaxT] = {};
+    int first[kVerifyMaxT] = {};
+    int ntok[kVerifyMaxT] = {};
+    int n = 0;
+};
+static_assert(sizeof(GdnConvGroups) <= 4096, "host GDN conv descriptor limit");
+void gdn_conv_l2_groups(const GdnConvGroups& groups, const float* qkv, const float* conv_w, float* h,
+                        int channels, int qk_heads, float eps, bool commit, void* stream);
 /// history <- the last 3 entries of [history | qkv_0 .. qkv_{n-1}], n = *n_keep (0 leaves it as it was).
 void gdn_conv_commit(float* history, const float* qkv, int channels, const int32_t* n_keep, void* stream);
 /// alpha/beta for T columns of x (T, n_embd): gate (T, h_v), beta (T, h_v).  Bitwise `fused_gdn_ab` per column.
@@ -48,20 +60,68 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 /// The recurrence + output norm for T tokens (h = (T, conv_channels) as q|k|v, gate/beta (T, h_v), z/y
 /// (T, value_dim)).  With `n_keep == nullptr` the state is read and NOT written (verify); otherwise the first
 /// *n_keep tokens are run and the state is written (commit; `y` may be scratch).  Bitwise `fused_gdn_step_norm`.
-/// Batch windows: up to 8 slot groups in one launch - group i is rows [first[i], first[i] + ntok[i]) of the
+/// Batch windows: up to kVerifyMaxT slot groups in one launch - group i is rows [first[i], first[i] + ntok[i]) of the
 /// window's buffers, recurring over its own slot's state[i] (and committing keep[i] tokens when keep is given).
 struct GdnGroups {
-    float* state[8] = {};
-    const int32_t* keep[8] = {};
-    int first[8] = {};
-    int ntok[8] = {};
+    float* state[kVerifyMaxT] = {};
+    const int32_t* keep[kVerifyMaxT] = {};
+    int first[kVerifyMaxT] = {};
+    int ntok[kVerifyMaxT] = {};
     int n = 0;
 };
+static_assert(sizeof(GdnGroups) <= 4096, "host GDN descriptor limit");
 /// gdn_step_norm_multi over several slots' groups at once (the generic kernel, grid.y = group; per group the
 /// same arithmetic as one call each: bit-identical).  `commit`: every group keeps *keep[i] tokens, no outputs used.
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
                           const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
                           void* stream);
+
+/// Experimental deferred GDN state, one independently owned record per value head. Zero-initialize before use.
+/// Rank-one expansion changes FP32 rounding; validate error and performance against the ordinary recurrence.
+inline constexpr int kGdnDeferredR = 8;
+inline constexpr int kGdnDeferredS = 128;
+struct GdnDeferredHead {
+    int32_t count;
+    float g[kGdnDeferredR];
+    float k[kGdnDeferredR][kGdnDeferredS];
+    float delta[kGdnDeferredR][kGdnDeferredS];
+};
+struct GdnDeferredGroups {
+    float* state[kVerifyMaxT] = {};
+    GdnDeferredHead* deferred[kVerifyMaxT] = {};
+    int first[kVerifyMaxT] = {};
+    int ntok[kVerifyMaxT] = {};
+    int n = 0;
+};
+static_assert(sizeof(GdnDeferredGroups) < 3800, "CUDA kernel argument limit");
+/// Self-committing, exactly one row per group. Input, output, states and records must not overlap.
+/// Buffers and their device-side counts must remain alive through any captured graph replay.
+void gdn_step_norm_groups_deferred(const GdnDeferredGroups& groups, const float* h, int conv_channels,
+                                   const float* gate, const float* beta, const float* z, const float* gamma,
+                                   float eps, float* y, int h_k, int h_v, void* stream);
+/// Materialize the pending updates for all heads. Must be ordered on the same stream as recurrence calls.
+void gdn_deferred_flush(float* state, GdnDeferredHead* deferred, int h_v, void* stream);
+
+/// Experimental half-width base state. State storage is 16-bit; records remain FP32.
+/// Each state pointer is 2-byte aligned and points to S * h_v * S elements.
+/// State, records, inputs and outputs must not overlap; records start zeroed and stay live through graph replay.
+struct GdnDeferredHalfGroups {
+    uint16_t* state[kVerifyMaxT] = {};
+    GdnDeferredHead* deferred[kVerifyMaxT] = {};
+    int first[kVerifyMaxT] = {};
+    int ntok[kVerifyMaxT] = {};
+    int n = 0;
+};
+void gdn_step_norm_groups_deferred_f16(const GdnDeferredHalfGroups& groups, const float* h, int conv_channels,
+    const float* gate, const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, void* stream);
+void gdn_step_norm_groups_deferred_bf16(const GdnDeferredHalfGroups& groups, const float* h, int conv_channels,
+    const float* gate, const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, void* stream);
+void gdn_deferred_flush_f16(uint16_t* state, GdnDeferredHead* deferred, int h_v, void* stream);
+void gdn_deferred_flush_bf16(uint16_t* state, GdnDeferredHead* deferred, int h_v, void* stream);
+/// Convert non-overlapping device buffers; ordered on stream.
+void gdn_f32_to_f16(const float* src, uint16_t* dst, size_t n, void* stream);
+void gdn_f16_to_f32(const uint16_t* src, float* dst, size_t n, void* stream);
+
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr);

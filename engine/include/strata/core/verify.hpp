@@ -44,6 +44,10 @@
 #include <string>
 #include <vector>
 
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+namespace strata::kernels { struct Bf16CublasCtx; }
+#endif
+
 namespace strata::core {
 
 class PeerExperts;
@@ -150,7 +154,7 @@ public:
     /// Row t of the last window (a batch window: each slot's own rows) held a non-finite logit.
     bool nonfinite_in(int t) const {
         if (next_ != nullptr && !last_stage()) return next_->nonfinite_in(t);
-        return t >= 0 && t < 32 && ((nf_mask_ >> t) & 1u) != 0;
+        return t >= 0 && t < 128 && (((t < 64 ? nf_mask_ : nf_mask_hi_) >> (t % 64)) & 1ull) != 0;
     }
     static bool nan_guard_on();
     /// The most tokens one window holds (`init`'s `max_t`; 0 before it).
@@ -620,8 +624,11 @@ private:
     double fl_since_ms_ = 0, fl_flush_ms_ = 0, fl_launch_ms_ = 0;
     int32_t pl_prev_[2] = {-1, -1};
     std::vector<uint32_t> pl_ple_rows_;   ///< the window's PLE rows (T x PLE_N_HEADS), gathered when layer 0 is served
+    std::vector<uint32_t> batch_ple_rows_;  ///< deferred single-stage batch gather, owned until its graph reaches layer 1
+    bool batch_ple_pending_ = false;
     bool capture_commit_batch(const int* rows, int S, int hbase, std::string& err);
-    bool stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos, std::string& err);
+    bool stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos, std::string& err,
+                     bool allow_ple_overlap = false);
     strata::kernels::SamplerParams sampling_ = [] {
         strata::kernels::SamplerParams s;
         s.greedy = true;
@@ -730,14 +737,22 @@ private:
     static constexpr int kProfPer = 34;              // stamps per layer (32 left the hc-read second
                                       // half's up-stamp at slot 32 = the next layer's slot 0: D8)
     bool prof_on_ = false;
+    // Opt-in batch graph diagnostics; no event or snapshot allocation when disabled.
+    cudaEvent_t ws_ev_start_ = nullptr, ws_ev_end_ = nullptr;
+    int32_t* exp_diag_ = nullptr;
+    int64_t ws_seen_ = 0, ws_count_ = 0, exp_seen_ = 0;
+    double ws_rows_ = 0, ws_stage_ = 0, ws_launch_ = 0, ws_ple_ = 0, ws_wait_ = 0, ws_post_ = 0, ws_gpu_ = 0, ws_gap_ = 0;
+    std::chrono::steady_clock::time_point ws_prev_{};
+    void wall_split_report() const;
+    void exp_count_report(int rows);
     unsigned long long* prof_ = nullptr;              // device: n_layers * kProfPer + 4 stamps
     std::vector<unsigned long long> prof_h_;
     double prof_sum_[2][kProfPer] = {};   // [GDN / QSA layers][stage]
     int64_t prof_windows_ = 0;
-    double prof_t_sum_[strata::kernels::kVerifyLongT + 1][2][kProfPer] = {};   // the same per window size T (1..16), for profile_by_t_report
+    double prof_t_sum_[strata::kernels::kVerifyLongT + 1][2][kProfPer] = {};   // per window size, for profile_by_t_report
     int64_t prof_t_win_[strata::kernels::kVerifyLongT + 1] = {};
     bool rs_on_ = false;                      // STRATA_ROUTE_STATS
-    unsigned long long* rs_dev_ = nullptr;    // [9 T][n_layers][8 rows]: experts of row r that no earlier row of the window routed to
+    unsigned long long* rs_dev_ = nullptr;    // [kVerifyLongT + 1][n_layers][kVerifyLongT]
     int64_t rs_win_[strata::kernels::kVerifyLongT + 1] = {};
 
     const WeightTable* wt_ = nullptr;
@@ -754,6 +769,10 @@ private:
     int64_t last_pos0_ = 0;
     int32_t last_tokens_[strata::kernels::kVerifyLongT] = {};
     int64_t n_vocab_ = 0;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    strata::kernels::Bf16CublasCtx* bf16_cublas_ = nullptr; // main stream only; serialized graph replays
+    strata::kernels::Bf16CublasCtx* bf16_cublas_side_ = nullptr; // exclusively bound to side_
+#endif
     cudaStream_t cs_ = nullptr;
     cudaStream_t sh_cs_ = nullptr;
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
@@ -809,7 +828,7 @@ private:
     uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyMaxT * kNonfiniteBlocks flags
     int nf_row_ = -1;                     ///< nonfinite_row()
     int64_t nf_pos_ = -1;                 ///< nonfinite_pos()
-    uint32_t nf_mask_ = 0;                ///< nonfinite_in(): bit t = row t
+    uint64_t nf_mask_ = 0, nf_mask_hi_ = 0; ///< nonfinite_in(): one bit per row, up to 128
     void note_nonfinite(int T, const int64_t* pos_b);   ///< the window's flags (+ STRATA_NAN_INJECT) -> nf_row_
     float* h_x_ = nullptr;       float* m_x_ = nullptr;         // doorbell payload: T * n_embd
     int32_t* h_ids_ = nullptr;   int32_t* m_ids_ = nullptr;     // T * k
@@ -876,6 +895,8 @@ private:
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
     uint8_t* xil_ = nullptr;                                  // fork F4: the interleaved copy of xq_'s 2-4 columns
     uint8_t* sh_xq_ = nullptr;                                // T columns of q8_1 for shared expert branch
+    float* dense_split_scratch_ = nullptr;                    // caller-owned Split-K scratch on main stream (0 graph allocs)
+    static constexpr size_t kDenseSplitScratchFloats = 524288; // 2 MiB (covers parts<=8, T<=32, n_out<=2048)
     float *qkv_L_ = nullptr, *h_L_ = nullptr, *gate_L_ = nullptr, *beta_L_ = nullptr;   // per GDN layer
     float *z_ = nullptr, *y_ = nullptr, *y_dummy_ = nullptr;
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *idx_raw_L_ = nullptr;

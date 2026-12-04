@@ -18,10 +18,56 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 
 namespace strata::program::batch_groups {
+
+/// If piped drafting is unavailable, admissions may still run a plain batch window across all slots.
+inline int mtp_fallback_rows(int slots, int groups, int narrow, int wide) {
+    return groups > 1 ? std::max(narrow, std::min(slots, wide)) : narrow;
+}
+/// A group's verifier width can grow, but each MTP draft chain stays within its configured rows.
+inline int piped_slot_rows(int drafts, bool lookup, int spec, int window_cap, int group_slots) {
+    int rows = 1 + drafts;
+    if (lookup) rows = std::max(rows, std::min(spec, window_cap / std::max(1, group_slots)));
+    return rows;
+}
+inline int piped_group_rows(int slots, int slot_rows, bool read_wide, int groups, int narrow) {
+    const int rows = slots * slot_rows;
+    return read_wide && groups > 1 ? std::max(rows, narrow) : rows;
+}
+
+/// Each group gets a disjoint region of the stage hand-off and deferred-commit arenas.
+inline int piped_handoff_rows(int group_rows, int groups, int narrow) {
+    return std::max(narrow, group_rows * std::max(1, groups));
+}
+/// A slot's MTP drafter cannot consume more than its own narrow row allocation.
+inline bool piped_slot_read_wide_safe(bool enabled, int group_rows, int slot_rows, int narrow) {
+    return enabled && group_rows > slot_rows && group_rows <= narrow;
+}
+/// DFlash2 has per-slot drafters, not the MTP proposal chains used by the pipeline.
+inline bool piped_df2_supported(bool df2, bool split, int groups) {
+    return !df2 || !split || groups <= 1;
+}
+
+/// Opt-in wide DFlash2 can fill the whole verifier window; native MTP keeps its existing reservation.
+inline int wide_batch_rows(bool df2, int spec, int slots, int wide) {
+    return df2 ? wide : std::min(std::max(spec, 2 * slots), wide);
+}
+
+/// Limit each slot to proposals the drafter actually generated and to its remaining budgets.
+inline int df2_extra_rows(int spare, int active, int ordinal, int max_drafts, int configured_drafts,
+                          int64_t remaining_output, int64_t remaining_context, int requested_cap) {
+    if (active <= 0) return 0;
+    int want = spare / active + (ordinal < spare % active ? 1 : 0);
+    want = std::min(want, std::min(max_drafts, configured_drafts));
+    want = (int) std::min<int64_t>(want, std::max<int64_t>(0, remaining_output));
+    want = (int) std::min<int64_t>(want, std::max<int64_t>(0, remaining_context));
+    return std::min(want, requested_cap);
+}
+
 
 /// STRATA_PIPE_ADAPT_EVERY=auto: the interval follows what the rounds find (pipe_adapt_next), from kPipeAdaptStart.
 /// (The floor is where a fixed interval measured best on 2x RTX 3090 with two conversations whose experts do not all
@@ -41,6 +87,10 @@ inline int pipe_adapt_every(const char* value) {
 /// An opt-in switch of the slot read (STRATA_SLOT_READ, STRATA_SLOT_READ_WIDE, STRATA_SLOT_READ_AHEAD): on only when set to something
 /// that is not "0" (unset and empty are off).  The PRs #5866 / #5868 had the wide and ahead reads on unless "0".
 inline bool switch_on(const char* value) { return value != nullptr && value[0] != '\0' && value[0] != '0'; }
+/// Preserve an explicit self-commit setting; otherwise an explicit pipeline request takes precedence over defaults.
+inline bool disable_default_self_commit(const char* piped, const char* self_commit) {
+    return switch_on(piped) && self_commit == nullptr;
+}
 /// The wide read (a slot alone in its group takes the group's whole window) needs the slot read itself.
 inline bool slot_read_wide_on(const char* slot_read, const char* wide) { return switch_on(slot_read) && switch_on(wide); }
 /// The read ahead (the next window of a read goes behind the one in flight) needs the wide read.

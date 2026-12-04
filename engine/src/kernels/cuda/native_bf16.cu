@@ -7,6 +7,12 @@
 #include "strata/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
+#if !defined(__HIPCC__)
+#include <cublas_v2.h>
+#include <cuda_bf16.h>
+#include <new>
+#endif
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -14,6 +20,97 @@
 #include <string>
 
 namespace strata::kernels {
+#if !defined(__HIPCC__)
+struct Bf16CublasCtx {
+    int device = -1, max_tokens = 0, max_k = 0, staged_k = 0, staged_tokens = 0;
+    cudaStream_t stream = nullptr;
+    cublasHandle_t handle = nullptr;
+    void* workspace = nullptr;
+    __nv_bfloat16* x = nullptr;
+};
+
+__global__ void bf16_gemm_stage_kernel(const float* x, int64_t ldx, __nv_bfloat16* out, int k, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n * k) out[i] = __float2bfloat16_rn(x[(int64_t)(i / k) * ldx + i % k]);
+}
+
+__global__ void bf16_gemm_stage2_kernel(const float* x, int64_t ldx, __nv_bfloat162* out, int k, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int kp = k / 2;
+    if (i < n * kp) {
+        const float2 v = *reinterpret_cast<const float2*>(x + (int64_t)(i / kp) * ldx + 2 * (i % kp));
+        out[i] = __floats2bfloat162_rn(v.x, v.y);
+    }
+}
+
+void bf16_gemm_cublas_destroy(Bf16CublasCtx* ctx) {
+    if (!ctx) return;
+    int previous = -1;
+    (void)cudaGetDevice(&previous);
+    if (ctx->device >= 0 && previous != ctx->device) (void)cudaSetDevice(ctx->device);
+    if (ctx->handle) (void)cublasDestroy(ctx->handle);
+    if (ctx->workspace) (void)cudaFree(ctx->workspace);
+    if (ctx->x) (void)cudaFree(ctx->x);
+    if (previous >= 0 && previous != ctx->device) (void)cudaSetDevice(previous);
+    delete ctx;
+}
+
+Bf16CublasCtx* bf16_gemm_cublas_init(int device, void* stream, int max_tokens, int max_k) {
+    int current = -1;
+    cudaDeviceProp prop{};
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (!stream || max_tokens <= 0 || max_k <= 0 || max_tokens > std::numeric_limits<int>::max() / max_k ||
+        cudaGetDevice(&current) != cudaSuccess || current != device ||
+        cudaGetDeviceProperties(&prop, device) != cudaSuccess || prop.major < 8 ||
+        cudaStreamIsCapturing(static_cast<cudaStream_t>(stream), &capture) != cudaSuccess ||
+        capture != cudaStreamCaptureStatusNone)
+        return nullptr;
+    auto* ctx = new (std::nothrow) Bf16CublasCtx;
+    if (!ctx) return nullptr;
+    ctx->device = device; ctx->stream = static_cast<cudaStream_t>(stream);
+    ctx->max_tokens = max_tokens; ctx->max_k = max_k;
+    constexpr size_t workspace_bytes = 4u << 20;
+    if (cublasCreate(&ctx->handle) != CUBLAS_STATUS_SUCCESS ||
+        cublasSetPointerMode(ctx->handle, CUBLAS_POINTER_MODE_HOST) != CUBLAS_STATUS_SUCCESS ||
+        cublasSetMathMode(ctx->handle, CUBLAS_DEFAULT_MATH) != CUBLAS_STATUS_SUCCESS ||
+        cublasSetStream(ctx->handle, ctx->stream) != CUBLAS_STATUS_SUCCESS ||
+        cudaMalloc(&ctx->workspace, workspace_bytes) != cudaSuccess ||
+        cudaMalloc(&ctx->x, (size_t)max_tokens * max_k * sizeof(__nv_bfloat16)) != cudaSuccess ||
+        cublasSetWorkspace(ctx->handle, ctx->workspace, workspace_bytes) != CUBLAS_STATUS_SUCCESS) {
+        bf16_gemm_cublas_destroy(ctx);
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    return ctx;
+}
+
+void bf16_gemm_cublas_stage(Bf16CublasCtx* ctx, const float* x, int64_t ldx, int n_in, int n_tok) {
+    if (!ctx || !x || n_in <= 0 || n_in > ctx->max_k || n_tok <= 0 || n_tok > ctx->max_tokens || ldx < n_in)
+        throw std::invalid_argument("bf16_gemm_cublas_stage: invalid input");
+    ctx->staged_k = n_in; ctx->staged_tokens = n_tok;
+    const int count = n_in * n_tok;
+    if ((n_in & 1) == 0 && (ldx & 1) == 0 && (reinterpret_cast<uintptr_t>(x) & 7u) == 0)
+        bf16_gemm_stage2_kernel<<<(count / 2 + 255) / 256, 256, 0, ctx->stream>>>(
+            x, ldx, reinterpret_cast<__nv_bfloat162*>(ctx->x), n_in, n_tok);
+    else
+        bf16_gemm_stage_kernel<<<(count + 255) / 256, 256, 0, ctx->stream>>>(x, ldx, ctx->x, n_in, n_tok);
+    const cudaError_t error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(std::string("bf16_gemm_cublas_stage: ") + cudaGetErrorString(error));
+}
+
+void bf16_gemm_cublas_f32in(Bf16CublasCtx* ctx, const uint16_t* w, float* y, int64_t ldy,
+                            int n_in, int n_out, int n_tok) {
+    if (!ctx || !w || !y || n_in != ctx->staged_k || n_tok != ctx->staged_tokens || n_out <= 0 ||
+        ldy < n_out || ldy > std::numeric_limits<int>::max())
+        throw std::invalid_argument("bf16_gemm_cublas_f32in: invalid input");
+    const float one = 1.0f, zero = 0.0f;
+    const cublasStatus_t st = cublasGemmEx(ctx->handle, CUBLAS_OP_T, CUBLAS_OP_N, n_out, n_tok, n_in,
+        &one, w, CUDA_R_16BF, n_in, ctx->x, CUDA_R_16BF, n_in, &zero, y, CUDA_R_32F, (int)ldy,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    if (st != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("bf16_gemm_cublas_f32in: cuBLAS status " + std::to_string((int)st));
+}
+#endif
+
 namespace {
 
 // The FP32-activation MMVF implementation below is adapted from llama.cpp
@@ -127,11 +224,13 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
 // the same kernel for up to 8 activation rows - the weight row is read ONCE and every
 // token keeps its own accumulator with exactly the single-row kernel's order (pairs, two ordered FMAs, the same warp
 // and block reductions), so each output is bit-identical to a bf16_f32_mmvf_kernel launch of its own.
-template <int BLOCK_SIZE, int NT, bool EXACT_T = true>
+template <int BLOCK_SIZE, int NT, bool EXACT_T = true, bool GRID_T = false>
 __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const uint16_t* __restrict__ w,
                                           float* y_, int64_t ldy, int n_in, int n_tok, int fast) {
-    const float* STRATA_PDL_RESTRICT x = x_;   // __restrict__ below sm_70 only (pdl.hpp, #1469)
-    float* STRATA_PDL_RESTRICT y = y_;
+    const int token0 = GRID_T ? (int) blockIdx.y * NT : 0;
+    const float* STRATA_PDL_RESTRICT x = x_ + (int64_t) token0 * ldx;
+    float* STRATA_PDL_RESTRICT y = y_ + (int64_t) token0 * ldy;
+    if constexpr (GRID_T) n_tok = min(NT, n_tok - token0);
     const int t = threadIdx.x;
     const uint16_t* row = w + (size_t) blockIdx.x * n_in;
     const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
@@ -154,7 +253,7 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const u
     }
     pdl_wait();
 #ifdef STRATA_Q4_OPT   // qwen4-opt: the q4_lite width, as in bf16_f32_mmvf_kernel
-    if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2048) {
+    if (!GRID_T && BLOCK_SIZE == 256 && fast != 0 && n_in == 2048) {
         float2 xin[NT][4];
 #pragma unroll
         for (int qq = 0; qq < 4; ++qq)
@@ -177,7 +276,7 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const u
         }
     } else
 #endif
-    if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2560) {
+    if (!GRID_T && BLOCK_SIZE == 256 && fast != 0 && n_in == 2560) {
         // BW-DENSE (STRATA_SMALL_UNR bit 0): the router-shaped read (2560 inputs, 256 threads: five passes of one weight pair each, all
         // in range) with constant trip counts, so the activation loads of every pass are in flight together instead of one memory
         // latency a pass.  The same FMAs in the same order (pass ascending, w0 then w1): bitwise the loop below.
@@ -347,10 +446,16 @@ __global__ void bf16_f32_mmvf_rows_kernel(const float* __restrict__ x, int64_t l
                     if (k < n_tok) y[(size_t) k * ldy + o0 + r] = acc[r][k];
 }
 
-template <int B>
+template <int B, int RPB = 4>
 void launch_rows(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int n_in, int n_out, int n_tok,
                  cudaStream_t st, const uint16_t* w_aux = nullptr, float* y_aux = nullptr, int64_t ldy_aux = 0) {
-    constexpr int RPB = 4;
+    if constexpr (RPB == 4) {
+        static const bool rows1 = [] { const char* v = std::getenv("STRATA_MMVF_ROWS1_256"); return v && v[0] == '1'; }();
+        if (rows1 && n_in == 2048 && n_out == 256) {
+            launch_rows<B, 1>(x, ldx, w, y, ldy, n_in, n_out, n_tok, st, w_aux, y_aux, ldy_aux);
+            return;
+        }
+    }
     const unsigned nb = (unsigned) ((n_out + RPB - 1) / RPB);
     static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
     if (w_aux != nullptr) {   // S26 STRATA_LFUSE: + one aux row block
@@ -606,6 +711,33 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
     if (n_tok < 1 || n_tok > STRATA_VERIFY_MAX_T || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 ||
         x == nullptr || w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows (16 in a wide build), even n_in/ldx, aligned pointers");
+#if STRATA_VERIFY_MAX_T > 16
+    if (n_tok > 16) {
+        static const bool wide = [] { const char* v = std::getenv("STRATA_ROUTER_WIDE"); return v && v[0] == '1' && v[1] == '\0'; }();
+        if (wide && n_in >= 256 && n_out >= 64) {
+            const cudaStream_t st = (cudaStream_t) stream;
+            const dim3 grid((unsigned) n_out, (unsigned) ((n_tok + 15) / 16));
+#define STRATA_ROUTER_WIDE_CASE(N) case N: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 16, false, true>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break
+            switch (mmvf_block_size(n_in)) {
+                STRATA_ROUTER_WIDE_CASE(32); STRATA_ROUTER_WIDE_CASE(64); STRATA_ROUTER_WIDE_CASE(96);
+                STRATA_ROUTER_WIDE_CASE(128); STRATA_ROUTER_WIDE_CASE(160); STRATA_ROUTER_WIDE_CASE(192);
+                STRATA_ROUTER_WIDE_CASE(224); STRATA_ROUTER_WIDE_CASE(256);
+            }
+#undef STRATA_ROUTER_WIDE_CASE
+            const cudaError_t result = cudaGetLastError();
+            if (result != cudaSuccess)
+                throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + cudaGetErrorString(result));
+            return;
+        }
+        // Process all rows on the existing 16-row path when the opt-in is off or ineligible.
+        for (int t = 0; t < n_tok; t += 16) {
+            const int count = std::min(16, n_tok - t);
+            bf16_gemv_fp32_mmvf_multi(x + int64_t(t) * ldx, ldx, w, y + int64_t(t) * ldy,
+                                      ldy, n_in, n_out, count, stream);
+        }
+        return;
+    }
+#endif
     const cudaStream_t st = (cudaStream_t) stream;
     static const bool rows = [] { const char* v = std::getenv("STRATA_MMVF_ROWS"); return v && v[0] == '1'; }();
     if (rows && n_out >= 64 && n_tok <= 8) {   // (the opt-in rows kernels hold 8 columns: a wider window takes the switch below)

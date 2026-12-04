@@ -21,6 +21,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -33,6 +34,33 @@ struct SessionState {
 
     GdnBuffers gdn;                 ///< the 36 GDN layers share one set of scratch; their STATE is per layer
     float* gdn_state = nullptr;     ///< (n_gdn_layers, gdn_state_floats)
+    bool gdn_state_f16 = false;      ///< batch slot stores S in FP16, conv history in FP32
+    uint64_t gdn_layer_bytes(const ModelGeometry& g) const {
+        const uint64_t n = (uint64_t)g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+        const uint64_t state_bytes = gdn_state_f16 ? ((n * 2 + 3) & ~uint64_t(3)) : n * 4;
+        return state_bytes + (uint64_t)g.ssm_conv_channels * (g.ssm_d_conv - 1) * 4;
+    }
+    float* gdn_layer_ptr(const ModelGeometry& g, size_t index) const {
+        return reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(gdn_state) + index * gdn_layer_bytes(g));
+    }
+    float* gdn_conv_ptr(const ModelGeometry& g, size_t index) const {
+        const uint64_t n = (uint64_t)g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+        const uint64_t state_bytes = gdn_state_f16 ? ((n * 2 + 3) & ~uint64_t(3)) : n * 4;
+        return reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(gdn_layer_ptr(g, index)) + state_bytes);
+    }
+    // Optional, batch-slot-only. The owner keeps the allocation alive across session copies and frees it on its device.
+    void* gdn_defer = nullptr;
+    std::shared_ptr<void> gdn_defer_owner;
+    int gdn_defer_heads = 0;
+    int gdn_defer_device = -1;
+    int64_t gdn_defer_layers = 0;
+    uint64_t gdn_defer_state_stride = 0;
+    // Caller selects the owning device; subsequent state consumers must be ordered on the supplied stream.
+    // Nonblocking cross-stream copies must synchronize before and after flush/reset.
+    bool init_gdn_deferred(const ModelGeometry& g, int device, std::string& error);
+    void flush_gdn_deferred(void* stream) const;
+    void flush_gdn_deferred_layer(int64_t ordinal, void* stream) const;
+    bool reset_gdn_deferred(void* stream) const;
 
     QsaState* qsa_states = nullptr;      ///< one per QSA layer
     void* qsa_state_arena = nullptr;
@@ -96,10 +124,10 @@ struct SessionState {
 /// the default full range is byte-identical to the old whole-model carve.  Pure arithmetic - safe to call for
 /// a candidate range before anything is allocated, which is how the layer-split search prices a placement.
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
-                       int64_t layer_hi = -1);
+                       int64_t layer_hi = -1, bool gdn_f16 = false);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo = 0, int64_t layer_hi = -1);
+                      int64_t layer_lo = 0, int64_t layer_hi = -1, bool gdn_f16 = false);
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
 /// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
 void session_release(SessionState& s);

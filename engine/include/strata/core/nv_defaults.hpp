@@ -48,6 +48,16 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
 /// Sets `nv_default_env(major, minor)` in this process's environment where the user has not set the variable, prints one line to
 /// stderr when it set anything, and returns the names it set.  main_vram_bytes: the engine's main card's memory (see nv_default_env); 0 = not given.
 std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_vram_bytes = 0);
+
+#ifdef STRATA_Q4_OPT
+/// Apply the CUDA q4_lite preset before engine components read their environment.
+/// STRATA_QWEN4_FAST=0/off disables it, exact enables only strictly bit-exact
+/// switches, and 1/unset enables the full fast solo + wide-batch set.
+/// Explicit per-switch values always win. `major` is the lowest capability among
+/// visible devices. batch_mtp includes the environment-requested mode, and
+/// dflash2 includes --draft auto.
+void apply_qwen4_fast_defaults(int major, int batch, bool batch_mtp, bool dflash2);
+#endif
 /// Whether apply_nv_defaults put STRATA_ADAPT_FETCH in the environment (it was the default, not the user's setting); the engine's lines about the switch say so.
 /// (Inline, so a build that does not link nv_defaults.cpp - Metal, SYCL - still compiles the engine's lines: it reads false there.)
 inline bool& adapt_fetch_default_flag() { static bool v = false; return v; }

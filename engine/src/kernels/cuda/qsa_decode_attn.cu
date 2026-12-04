@@ -353,10 +353,39 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
                                                                  scratch_stride);
 }
 
+constexpr int kLegacyAttnSlots = 24;
+struct QsaAttnLegacySlots { QsaAttnPools p[kLegacyAttnSlots]; };
+static_assert(sizeof(QsaAttnLegacySlots) + 256 <= 4096, "kernel parameter budget");
+
+// Each homogeneous KV mode uses at most five pointers, including its page table.
+struct QsaAttnSlotPtrs { const void* k; const void* v; const uint16_t* ks; const uint16_t* vs; const int32_t* pages; };
+struct QsaAttnSlotPtrs64 { QsaAttnSlotPtrs p[kQsaAttnMaxSlots]; };
+static_assert(sizeof(QsaAttnSlotPtrs) == 5 * sizeof(void*), "unexpected pointer layout");
+static_assert(sizeof(QsaAttnSlotPtrs64) + 256 <= 3840, "kernel parameter budget");
+
+template <int MODE>
+__device__ __forceinline__ QsaAttnPools unpack_attn_slot(const QsaAttnSlotPtrs& x) {
+    QsaAttnPools p{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, x.pages
+#if defined(STRATA_KV_FP8)
+                   , false
+#endif
+    };
+    if constexpr (MODE == 0) { p.k_pool = (const uint16_t*) x.k; p.v_pool = (const uint16_t*) x.v; }
+    else if constexpr (MODE == 1) { p.k_q = (const int8_t*) x.k; p.v_q = (const int8_t*) x.v; p.k_scale = x.ks; p.v_scale = x.vs; }
+    else if constexpr (MODE == 2) { p.k_q4 = (const uint8_t*) x.k; p.v_q4 = (const uint8_t*) x.v; }
+    else { p.k_q = (const int8_t*) x.k; p.v_q4 = (const uint8_t*) x.v; p.k_scale = x.ks; }
+    return p;
+}
+#if defined(__HIPCC__)
+#define STRATA_ATTN_GRID_CONSTANT const
+#else
+#define STRATA_ATTN_GRID_CONSTANT const __grid_constant__
+#endif
+
 // The same blocks for queries of different slots: query blockIdx.z reads its own slot's pools, everything else is
 // attn_chunk_kernel's batched form (qsa_decode_attn_slots).
 template <int KV_MODE, bool LANE_CELL>
-__global__ void __launch_bounds__(THREADS) attn_chunk_slots_kernel(const float* __restrict__ q, QsaAttnSlotPools ps,
+__global__ void __launch_bounds__(THREADS) attn_chunk_slots_kernel(const float* __restrict__ q, QsaAttnLegacySlots ps,
                                                                    const int32_t* __restrict__ ids,
                                                                    const int32_t* __restrict__ step, int n_kv_heads,
                                                                    int page_size, float scale,
@@ -368,9 +397,24 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_slots_kernel(const float* 
                                                       part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
 }
 
+// CUDA graph captures the compact descriptor by value, not a borrowed host pointer.
+template <int KV_MODE, bool LANE_CELL>
+__global__ void __launch_bounds__(THREADS) attn_chunk_slots64_kernel(const float* __restrict__ q, STRATA_ATTN_GRID_CONSTANT QsaAttnSlotPtrs64 ps,
+        const int32_t* __restrict__ ids, const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale,
+        float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l, int n_chunks, int cap, long long stride) {
+    const QsaAttnPools p = unpack_attn_slot<KV_MODE>(ps.p[blockIdx.z]);
+    attn_chunk_body<KV_MODE, LANE_CELL, false, false>(q, p, ids, step, n_kv_heads, page_size, scale,
+                                                     part_acc, part_m, part_l, n_chunks, cap, stride);
+}
+// The banks are individual by-value arguments: graph-local and below the per-argument budget.
+constexpr int kAttnRowsBankSize = 16;
+struct QsaAttnRowsBank { QsaAttnPools p[kAttnRowsBankSize]; };
+static_assert(sizeof(QsaAttnRowsBank) <= 2048);
+static_assert(2 * sizeof(QsaAttnRowsBank) + 256 <= 4096);
+
 // Batch windows: query blockIdx.z attends over its own slot's pools (rows.p[z]); the default kernel otherwise.
 template <int KV_MODE>
-__global__ void __launch_bounds__(THREADS) attn_chunk_rows_kernel(const float* __restrict__ q, QsaAttnPoolsRows rows,
+__global__ void __launch_bounds__(THREADS) attn_chunk_rows_kernel(const float* __restrict__ q, QsaAttnRowsBank lo, QsaAttnRowsBank hi,
                                                                   const int32_t* __restrict__ ids,
                                                                   const int32_t* __restrict__ step, int n_kv_heads,
                                                                   int page_size, float scale,
@@ -378,7 +422,9 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_rows_kernel(const float* _
                                                                   float* __restrict__ part_m,
                                                                   float* __restrict__ part_l, int n_chunks, int cap,
                                                                   long long scratch_stride) {
-    attn_chunk_body<KV_MODE, false, false, false>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale,
+    const unsigned row = blockIdx.z;
+    const auto& pools = row < kAttnRowsBankSize ? lo.p[row] : hi.p[row - kAttnRowsBankSize];
+    attn_chunk_body<KV_MODE, false, false, false>(q, pools, ids, step, n_kv_heads, page_size, scale,
                                                   part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
 }
 
@@ -755,20 +801,32 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
 // with the exact pre75 arithmetic and accumulation order (bitwise identical to per-query attn_chunk_kernel_pre75).
 template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
 __global__ void __launch_bounds__(THREADS) attn_chunk_slots_pre75_kernel(
-    const float* __restrict__ q, QsaAttnSlotPools ps, const int32_t* __restrict__ ids,
+    const float* __restrict__ q, QsaAttnLegacySlots ps, const int32_t* __restrict__ ids,
     const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc,
     float* __restrict__ part_m, float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride) {
     attn_chunk_pre75_body<KV_MODE, NC_, DPP_>(q, ps.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc,
                                               part_m, part_l, n_chunks, cap, scratch_stride);
 }
 
+template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
+__global__ void __launch_bounds__(THREADS) attn_chunk_slots64_pre75_kernel(
+    const float* __restrict__ q, STRATA_ATTN_GRID_CONSTANT QsaAttnSlotPtrs64 ps, const int32_t* __restrict__ ids,
+    const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc,
+    float* __restrict__ part_m, float* __restrict__ part_l, int n_chunks, int cap, long long stride) {
+    const QsaAttnPools p = unpack_attn_slot<KV_MODE>(ps.p[blockIdx.z]);
+    attn_chunk_pre75_body<KV_MODE, NC_, DPP_>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
+                                              n_chunks, cap, stride);
+}
+
 // Per-row batched form of attn_chunk_kernel_pre75 (STRATA_BATCH_ATTN_ROWS=1 with STRATA_ATTN_DAILY=1).
 template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
 __global__ void __launch_bounds__(THREADS) attn_chunk_rows_pre75_kernel(
-    const float* __restrict__ q, QsaAttnPoolsRows rows, const int32_t* __restrict__ ids,
+    const float* __restrict__ q, QsaAttnRowsBank lo, QsaAttnRowsBank hi, const int32_t* __restrict__ ids,
     const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc,
     float* __restrict__ part_m, float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride) {
-    attn_chunk_pre75_body<KV_MODE, NC_, DPP_>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc,
+    const unsigned row = blockIdx.z;
+    const QsaAttnPools pools = row < kAttnRowsBankSize ? lo.p[row] : hi.p[row - kAttnRowsBankSize];
+    attn_chunk_pre75_body<KV_MODE, NC_, DPP_>(q, pools, ids, step, n_kv_heads, page_size, scale, part_acc,
                                               part_m, part_l, n_chunks, cap, scratch_stride);
 }
 #endif  // STRATA_ATTN_PRE75_BUILT
@@ -1168,6 +1226,34 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
         std::fprintf(stderr, "qsa_decode_attn_slots: unsupported geometry or missing buffers\n");
         std::exit(1);
     }
+    static const bool batch24 = [] {
+        const char* v = std::getenv("STRATA_QSA_ATTN_BATCH24"); return v && v[0] == '1' && v[1] == '\0';
+    }();
+    static const bool batch64 = [] {
+        const char* v = std::getenv("STRATA_QSA_ATTN_BATCH64"); return v && v[0] == '1' && v[1] == '\0';
+    }();
+    // The compact descriptor does not carry upstream's optional FP8 flag.
+    bool fp8 = false;
+    for (int64_t z = 0; z < n_q; ++z) fp8 |= qsa_pools_fp8(pools.p[z]);
+    const int group = batch64 && !fp8 ? 64 : batch24 ? 24 : 8;
+    if (n_q > group) {
+        const size_t stride = (size_t) qsa_decode_attn_scratch_floats(cap, s);
+        for (int64_t base = 0; base < n_q; base += group) {
+            const int count = (int) std::min<int64_t>(group, n_q - base);
+            QsaAttnSlotPools sub{};
+            for (int i = 0; i < count; ++i) sub.p[i] = pools.p[base + i];
+            if (!qsa_decode_attn_slots(q + (size_t)base * s.n_head * HD, sub, ids + (size_t)base * cap,
+                    steps + (size_t)base * kStepCount, cap, s, scratch + (size_t)base * stride,
+                    attn + (size_t)base * s.n_head * HD, count, stream)) {
+                for (int i = 0; i < count; ++i) {
+                    const size_t row = (size_t)base + i;
+                    qsa_decode_attn_batch(q + row * s.n_head * HD, pools.p[row], ids + row * cap,
+                        steps + row * kStepCount, cap, s, scratch + row * stride, attn + row * s.n_head * HD, 1, stream);
+                }
+            }
+        }
+        return true;
+    }
     const int kv_mode = attn_kv_mode(pools.p[0]);
     for (int64_t z = 0; z < n_q; ++z) {
         if (!pools.p[z].page_table) {
@@ -1196,14 +1282,25 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     float* part_m = scratch + (size_t) n_chunks * s.n_head * HD;
     float* part_l = part_m + (size_t) n_chunks * s.n_head;
     const float scale = 1.0f / sqrtf((float) HD);
+    const bool use64 = batch64 && !fp8 && n_q > kLegacyAttnSlots;
+    QsaAttnLegacySlots legacy{};
+    QsaAttnSlotPtrs64 compact{};
+    for (int64_t z = 0; z < n_q; ++z) {
+        const auto& p = pools.p[z];
+        if (!use64) { legacy.p[z] = p; continue; }
+        auto& d = compact.p[z];
+        d.k = kv_mode == 0 ? (const void*)p.k_pool : kv_mode == 2 ? (const void*)p.k_q4 : (const void*)p.k_q;
+        d.v = kv_mode == 0 ? (const void*)p.v_pool : kv_mode == 1 ? (const void*)p.v_q : (const void*)p.v_q4;
+        d.ks = p.k_scale; d.vs = p.v_scale; d.pages = p.page_table;
+    }
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     cudaStream_t st = (cudaStream_t) stream;
 #if defined(STRATA_ATTN_PRE75_BUILT)
     if (use_pre75) {
 #if defined(__HIPCC__)
-#define STRATA_ATTN_SLOTS_PRE75(M) attn_chunk_slots_pre75_kernel<M, 8, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
+#define STRATA_ATTN_SLOTS_PRE75(M) do { if (use64) attn_chunk_slots64_pre75_kernel<M, 8, true><<<grid, THREADS, 0, st>>>(q, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); else attn_chunk_slots_pre75_kernel<M, 8, true><<<grid, THREADS, 0, st>>>(q, legacy, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); } while (0)
 #else
-#define STRATA_ATTN_SLOTS_PRE75(M) attn_chunk_slots_pre75_kernel<M, 2, false><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
+#define STRATA_ATTN_SLOTS_PRE75(M) do { if (use64) attn_chunk_slots64_pre75_kernel<M, 2, false><<<grid, THREADS, 0, st>>>(q, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); else attn_chunk_slots_pre75_kernel<M, 2, false><<<grid, THREADS, 0, st>>>(q, legacy, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); } while (0)
 #endif
         if (kv_mode == 3) STRATA_ATTN_SLOTS_PRE75(3);
         else if (kv_mode == 2) STRATA_ATTN_SLOTS_PRE75(2);
@@ -1213,7 +1310,7 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     } else
 #endif
     {
-#define STRATA_ATTN_SLOTS(M, LC) attn_chunk_slots_kernel<M, LC><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
+#define STRATA_ATTN_SLOTS(M, LC) do { if (use64) attn_chunk_slots64_kernel<M, LC><<<grid, THREADS, 0, st>>>(q, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); else attn_chunk_slots_kernel<M, LC><<<grid, THREADS, 0, st>>>(q, legacy, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); } while (0)
         if (lane_cell) {
             if (kv_mode == 3) STRATA_ATTN_SLOTS(3, true);
             else if (kv_mode == 2) STRATA_ATTN_SLOTS(2, true);
@@ -1246,6 +1343,18 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
         std::fprintf(stderr, "qsa_decode_attn_batch_rows: unsupported geometry or missing buffers\n");
         std::exit(1);
     }
+    if (n_q > 2 * kAttnRowsBankSize) {
+        const size_t stride = (size_t) qsa_decode_attn_scratch_floats(cap, s);
+        for (int base = 0; base < n_q; base += 2 * kAttnRowsBankSize) {
+            QsaAttnPoolsRows chunk{};
+            chunk.n = (int) std::min<int64_t>(2 * kAttnRowsBankSize, n_q - base);
+            for (int i = 0; i < chunk.n; ++i) chunk.p[i] = rows.p[base + i];
+            qsa_decode_attn_batch_rows(q + (size_t) base * s.n_head * HD, chunk, ids + (size_t) base * cap,
+                                       steps + (size_t) base * kStepCount, cap, s, scratch + (size_t) base * stride,
+                                       attn + (size_t) base * s.n_head * HD, chunk.n, stream);
+        }
+        return;
+    }
     const int kv_mode = attn_kv_mode(pools);
     const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
     const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
@@ -1255,6 +1364,11 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     cudaStream_t st = (cudaStream_t) stream;
+    QsaAttnRowsBank lo{}, hi{};
+    for (int i = 0; i < n_q; ++i) {
+        if (i < kAttnRowsBankSize) lo.p[i] = rows.p[i];
+        else hi.p[i - kAttnRowsBankSize] = rows.p[i];
+    }
     // The plain kernel is what qsa_decode_attn_batch runs unless one of its variants is on (lane-cell scoring, the
     // pre-sm_75 / gfx103x kernel, the gfx906 swizzle): there each row goes through that call, one launch per row.
     static const bool lane_cell_rows = [] { const char* v = std::getenv("STRATA_ATTN_LANECELL"); return v && v[0] == '1'; }();
@@ -1285,9 +1399,9 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
 #if defined(STRATA_ATTN_PRE75_BUILT)
     if (use_pre75) {
 #if defined(__HIPCC__)
-#define STRATA_ATTN_ROWS_PRE75(M) attn_chunk_rows_pre75_kernel<M, 8, true><<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
+#define STRATA_ATTN_ROWS_PRE75(M) attn_chunk_rows_pre75_kernel<M, 8, true><<<grid, THREADS, 0, st>>>(q, lo, hi, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
 #else
-#define STRATA_ATTN_ROWS_PRE75(M) attn_chunk_rows_pre75_kernel<M, 2, false><<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
+#define STRATA_ATTN_ROWS_PRE75(M) attn_chunk_rows_pre75_kernel<M, 2, false><<<grid, THREADS, 0, st>>>(q, lo, hi, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
 #endif
         if (kv_mode == 3) STRATA_ATTN_ROWS_PRE75(3);
         else if (kv_mode == 2) STRATA_ATTN_ROWS_PRE75(2);
@@ -1297,7 +1411,7 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     } else
 #endif
     {
-#define STRATA_ATTN_ROWS(M) attn_chunk_rows_kernel<M><<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv, \
+#define STRATA_ATTN_ROWS(M) attn_chunk_rows_kernel<M><<<grid, THREADS, 0, st>>>(q, lo, hi, ids, steps, (int) s.n_head_kv, \
         (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
         if (kv_mode == 3) STRATA_ATTN_ROWS(3);
         else if (kv_mode == 2) STRATA_ATTN_ROWS(2);

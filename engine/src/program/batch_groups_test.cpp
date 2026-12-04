@@ -11,6 +11,7 @@
 //   7. STRATA_PIPE_ADAPT_EVERY=auto: starts at kPipeAdaptStart; a round that moved nearly all it may halves the
 //      interval, one that moved little doubles it, both within kPipeAdaptMin..kPipeAdaptMax.
 #include "strata/program/batch_groups.hpp"
+#include "strata/core/batch_rows.hpp"
 
 #include <cstdio>
 
@@ -32,6 +33,42 @@ bg::Input in(int batch, int stages) {
 
 int main() {
     std::printf("batch_groups_test\n");
+    check(bg::disable_default_self_commit("1", nullptr) && !bg::disable_default_self_commit("1", "1") &&
+          !bg::disable_default_self_commit("1", "0") && !bg::disable_default_self_commit("0", nullptr),
+          "pipeline request respects explicit self-commit");
+    check(bg::mtp_fallback_rows(16, 2, 8, 16) == 16 && bg::mtp_fallback_rows(32, 2, 8, 16) == 16 &&
+          bg::mtp_fallback_rows(4, 1, 8, 16) == 8, "fallback verifier capacity");
+    int rows[16]; int64_t pos[16] = {};
+    for (int i = 0; i < 16; ++i) rows[i] = i;
+    const int fallback = bg::mtp_fallback_rows(16, 2, 8, 16);
+    check(!strata::core::batch_rows_error(rows, 16, pos, 16, fallback, 0, true, 16) &&
+          !strata::core::batch_rows_error(rows + 8, 8, pos, 16, fallback, 8, true, 16),
+          "fallback verifier and handoff accept admissions and the second group");
+    const int slot4 = bg::piped_slot_rows(3, false, 4, 16, 4);
+    check(slot4 == 4 && bg::piped_group_rows(4, slot4, false, 2, 8) == 16,
+          "wide piped MTP: four slots with four rows fill one group");
+    const int slot2 = bg::piped_slot_rows(1, false, 2, 16, 8);
+    check(slot2 == 2 && bg::piped_group_rows(8, slot2, false, 2, 8) == 16,
+          "wide piped MTP: eight slots with two rows fill one group");
+    check(bg::piped_handoff_rows(16, 2, 8) == 32 && bg::piped_handoff_rows(16, 3, 8) == 48,
+          "every group has disjoint handoff and deferred-commit rows");
+    check(bg::piped_group_rows(4, slot4, false, 2, 8) > 8, "the same group is refused by an eight-row window");
+    check(bg::piped_slot_rows(1, true, 8, 16, 4) == 4 && bg::piped_slot_rows(1, true, 8, 8, 4) == 2,
+          "lookup proposals use the group limit and remain within spec");
+    check(bg::piped_slot_read_wide_safe(true, 8, 2, 8), "a single slot may read eight rows");
+    check(!bg::piped_slot_read_wide_safe(true, 16, 4, 8), "a single slot cannot exceed its eight-row drafter");
+    check(!bg::piped_df2_supported(true, true, 2) && bg::piped_df2_supported(true, true, 1) &&
+          bg::piped_df2_supported(false, true, 2), "pipelined DF2 refused, serial DF2 and pipelined MTP allowed");
+    check(bg::wide_batch_rows(true, 8, 4, 16) == 16, "wide DF2: four slots can use all 16 rows");
+    check(bg::wide_batch_rows(false, 8, 4, 16) == 8, "wide native MTP retains its prior reservation");
+    check(bg::wide_batch_rows(true, 8, 4, 8) == 8, "narrow build stays at eight rows");
+    for (int slot = 0; slot < 4; ++slot)
+        check(bg::df2_extra_rows(12, 4, slot, 7, 7, 100, 100, 99) == 3, "T16 DF2: each of four slots gets three proposals");
+    check(bg::df2_extra_rows(12, 4, 0, 7, 1, 100, 100, 99) == 1, "DF2 cannot consume proposals its configured drafter did not make");
+    check(bg::df2_extra_rows(12, 4, 0, 7, 7, 2, 100, 99) == 2, "DF2 respects remaining output");
+    check(bg::df2_extra_rows(12, 4, 0, 7, 7, 100, 1, 99) == 1, "DF2 respects remaining context");
+    check(bg::df2_extra_rows(12, 4, 0, 7, 7, 100, 100, 0) == 0, "DF2 respects explicit cap");
+    check(bg::df2_extra_rows(12, 0, 0, 7, 7, 100, 100, 99) == 0, "DF2 handles no active slots");
     check(bg::auto_groups(0, 4) == 1, "auto: no layer split, one group");
     check(bg::auto_groups(1, 2) == 2 && bg::auto_groups(1, 4) == 2 && bg::auto_groups(1, 3) == 1,
           "auto: two GPUs, 2 groups when the slots divide by 2");

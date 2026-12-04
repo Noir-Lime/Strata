@@ -5475,8 +5475,8 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
 namespace {
 // the verify window's per-entry tables in `expert_pool_dispatch_multi` (`kind`, `distinct`, `first_of`)
 // are fixed arrays of this many entries: a window's rows (kWindowMaxT) of the model's 10 routed experts must fit, and a
-// larger k is refused at run time rather than written past them.  128 for the 8-row window (as it was), 256 for 16.
-constexpr int64_t kMaxWindowEntries = strata::kernels::kWindowMaxT <= 8 ? 128 : 256;
+// larger k is refused at run time rather than written past them.  2048 accommodates 128 rows of 10 entries.
+constexpr int64_t kMaxWindowEntries = 2048;
 static_assert(strata::kernels::kWindowMaxT * 10 <= kMaxWindowEntries, "a verify window's entries overflow the tables");
 }  // namespace
 

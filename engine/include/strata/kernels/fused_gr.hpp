@@ -68,15 +68,29 @@ void fused_gr_quantize_q8_0(const uint16_t* bf16, uint8_t* out, int64_t n_blocks
 /// weight pointers and eps must be the same for every t); `xn_scratch` is n_tok * hc * n_embd floats.  Every
 /// token's outputs are bitwise `fused_gr_read(a[t])`.
 constexpr int kFusedGrMaxT = 8;
-/// A window of more than kFusedGrMaxT tokens is read in slices of at most kFusedGrMaxT (every token's outputs are
-/// strictly its own, so the slices are bitwise the one read); `a` and `xn_scratch` hold up to kFusedGrWideT tokens.
+/// A window may use the compiled wide path up to kFusedGrWideT; larger banks use the narrow fallback.
 constexpr int kFusedGrWideT = kWindowMaxT;
+/// Calls with 33..64 tokens are banked into slices without increasing the verifier's kWindowMaxT;
+/// calls of 9..32 remain bounded by the compiled kFusedGrWideT. `a` must hold n_tok entries and
+/// `xn_scratch` n_tok * hc * n_embd floats.
 /// Returns true when it also wrote the q8_1 images (every token's q8_mixed set and this read supports it).
 bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                          unsigned long long* stamp_buf = nullptr, int stamp_i0 = 0);
 
+/// CUDA parity hook: compare raw split reduction fused with finalize against
+/// the separate reduction and finalize. `a` points to n device-side argument structs.
+bool fused_gr_test_split_finalize(const FusedGrArgs* a, int n, const float* partial, int parts,
+                                  const float* inject, float* lo_scratch, int8_t* q, float* d,
+                                  bool split, void* stream, int bank_stride = 32);
+
 /// The bench only: the AMD latency-hidden kernels on (1) or off (0); -1 = STRATA_GR_FAST.
 void fused_gr_set_fast(int on);
+/// Tests: 0/1 force Q8 TC staged up off/on, -1 restores environment selection.
+void fused_gr_set_q8_up_stage(int on);
+/// Tests: select Q8 fast-down rows per warp (0: four, 1, 2, or -1: environment).
+void fused_gr_set_q8_fast(int rows);
+/// Test override for STRATA_HC_Q8_T16: 0 sliced, 1 wide, -1 environment.
+void fused_gr_set_q8_t16(int on);
 /// The bench only: the v3 read's weight-prefetch kernels (STRATA_GR_V3_PF, bit 0 down / bit 1 up) for every read; -1 = the environment.
 void fused_gr_v3_pf(int mask);
 /// The bench only: registers / spills / shared memory / resident blocks a multiprocessor of the v3 kernels (T = 4), one line each.

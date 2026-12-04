@@ -189,7 +189,8 @@ constexpr int PS4 = 9;    // stride of the transposed probabilities P[key][query
 }
 
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos, int ring_slots,
-                   int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch_ptr) {
+                   int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch_ptr, bool causal) {
+    if (causal) throw std::invalid_argument("df2_attention: causal attention is not supported on SYCL");
     sycl::queue* qu = strata::q_of(stream);
     static const int env_v = [] { const char* e = std::getenv("STRATA_DF2_ATTN"); return e ? std::atoi(e) : 0; }();
     const int av = g_attn_variant != 0 ? g_attn_variant : env_v != 0 ? env_v : DF2_ATTN_AUTO;
@@ -1101,6 +1102,14 @@ void df2_tap_gr(const float* R, int64_t R_stride, const float* bo, int64_t bo_st
         }
         out[(size_t) r * out_stride + i] = (rs + bo[(size_t) r * bo_stride + i] * wsum) / (float) hc;
     });
+}
+
+// The SYCL backend only implements the original 32Q/8KV geometry.
+void df2_attention_shaped(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                          int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch,
+                          int q_heads, int kv_heads, bool causal) {
+    if (q_heads != 32 || kv_heads != 8) throw std::invalid_argument("df2_attention_shaped: unsupported SYCL geometry");
+    df2_attention(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, xq, xd, stream, tag, epoch, causal);
 }
 
 }  // namespace strata::kernels

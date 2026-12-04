@@ -2474,11 +2474,11 @@ __global__ void native_quantize_q8_1_il_kernel(const float* __restrict__ x, Q81B
 
 #endif  // !__HIPCC__
 
-void validate_shape(int n_in, int ncols, int block_elems = Q8K) {
+void validate_shape(int n_in, int ncols, int block_elems = Q8K, int max_cols = MAX_NCOLS) {
     if (n_in <= 0 || n_in % block_elems != 0) {
         throw std::invalid_argument("native MMVQ requires n_in > 0 and divisible by its block element count");
     }
-    if (ncols < 1 || ncols > MAX_NCOLS) throw std::invalid_argument("native MMVQ requires 1 <= ncols <= MAX_NCOLS");
+    if (ncols < 1 || ncols > max_cols) throw std::invalid_argument("native MMVQ: invalid column count");
 }
 void validate_pointer(const void* p) {
     if (!p || reinterpret_cast<std::uintptr_t>(p) % 4 != 0) {
@@ -3275,12 +3275,12 @@ void native_mmvq_set_b6_rows(int mode) { g_b6_rows = mode; }
 int native_mmvq_b6_rows() { return b6_rows_mode(); }
 
 std::size_t native_q8_1_bytes(int n_in, int ncols) {
-    validate_shape(n_in, ncols);
+    validate_shape(n_in, ncols, Q8K, STRATA_VERIFY_MAX_T > 8 ? STRATA_VERIFY_MAX_T : 8);
     return std::size_t(ncols) * std::size_t(n_in / Q8K) * sizeof(Q81Block);
 }
 
 void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, void* stream) {
-    validate_shape(n_in, ncols);
+    validate_shape(n_in, ncols, Q8K, STRATA_VERIFY_MAX_T > 8 ? STRATA_VERIFY_MAX_T : 8);
     validate_pointer(x);
     validate_pointer(x_q8_1);
     validate_stream(stream);
@@ -3772,12 +3772,18 @@ static int dense_i8_tc_min_t() {
     return v;
 }
 
+static int dense_i8_tc_min_out() {
+    static const int v = [] { const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_OUT");
+        return (e && e[0]) ? std::max(1, std::atoi(e)) : 1024; }();
+    return v;
+}
+
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
     // Clean-room MIT coalesced INT8 Tensor Core path (sm_80+: RTX 3090 & RTX 5090):
-    // Evaluates T >= min_t (default 3; STRATA_DENSE_I8_TC=0 disables; STRATA_DENSE_I8_TC_MIN_T overrides)
-    // up to T=16 in a single coalesced smem-staged weight pass using mma.m16n8k32/k16.
-    if (n_out >= 1024 && ncols >= dense_i8_tc_min_t() && ncols <= 16 &&
+    // Evaluates T >= min_t (default 9; STRATA_DENSE_I8_TC=0 disables; STRATA_DENSE_I8_TC_MIN_T overrides)
+    // up to T=32 in a single coalesced smem-staged weight pass using mma.m16n8k32/k16.
+    if (n_out >= dense_i8_tc_min_out() && ncols >= dense_i8_tc_min_t() && ncols <= 128 &&
         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled()) {
         if (dense_i8_tc_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
             strata::dispatch::kernel(strata::dispatch::kDense, 30, ggml_type, n_in, n_out, ncols);
@@ -3821,7 +3827,13 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
 
 #if !defined(__HIPCC__)
 std::size_t native_q8_1_il_bytes(int n_in, int ncols) {
-    validate_shape(n_in, ncols);
+    validate_shape(n_in, ncols, Q8K, STRATA_VERIFY_MAX_T > 8 ? STRATA_VERIFY_MAX_T : 8);
+    if (ncols > 8) {
+        std::size_t total = 0;
+        for (int first = 0; first < ncols; first += 8)
+            total += native_q8_1_il_bytes(n_in, std::min(8, ncols - first));
+        return total;
+    }
     return std::size_t(n_in / Q8K) * std::size_t(native_q8_1_il_cp(ncols)) * (16 * sizeof(int) + sizeof(float));
 }
 
@@ -3843,8 +3855,20 @@ void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in,
 }
 
 void native_q8_1_interleave(const void* x_q8_1, void* x_il, int n_in, int ncols, void* stream) {
-    validate_shape(n_in, ncols);
-    if (ncols < 2 || ncols > 8) throw std::invalid_argument("native_q8_1_interleave requires 2 <= ncols <= 8");
+    validate_shape(n_in, ncols, Q8K, STRATA_VERIFY_MAX_T > 8 ? STRATA_VERIFY_MAX_T : 8);
+    if (ncols > 8) {
+        validate_pointer(x_q8_1); validate_pointer(x_il); validate_stream(stream);
+        std::size_t offset = 0;
+        for (int first = 0; first < ncols; first += 8) {
+            const int count = std::min(8, ncols - first);
+            // A single-column tail is unused by the interleaved path; its padded image is still well-defined.
+            const auto* src = static_cast<const Q81Block*>(x_q8_1) + std::size_t(first) * (n_in / Q8K);
+            native_q8_1_interleave(src, static_cast<uint8_t*>(x_il) + offset, n_in, count, stream);
+            offset += native_q8_1_il_bytes(n_in, count);
+        }
+        return;
+    }
+    if (ncols < 1 || ncols > 8) throw std::invalid_argument("native_q8_1_interleave requires 1 <= ncols <= 8 per bank");
     validate_pointer(x_q8_1);
     validate_pointer(x_il);
     validate_stream(stream);

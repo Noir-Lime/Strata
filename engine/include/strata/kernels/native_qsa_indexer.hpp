@@ -1,6 +1,7 @@
 #pragma once
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/rope_scaling.hpp"
+#include "strata/kernels/window_limits.hpp"
 
 namespace strata::kernels {
 
@@ -48,6 +49,22 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
                                      const float* gamma, float epsilon,
                                      const QsaIndexerBuffers& buffers, const QsaShapes& shapes,
                                      int64_t max_cells, const RopeScaling& scaling, void* stream);
+
+// Distinct slots, each owning a contiguous run in raw/position inputs.
+struct QsaIndexerAppendGroups {
+    static constexpr int kMax = kWindowMaxT;
+    struct Group {
+        QsaIndexerBuffers buffers;
+        int64_t max_cells;
+        int first;
+        int ntok;
+    } group[kMax]{};
+    int ng = 0;
+};
+static_assert(QsaIndexerAppendGroups::kMax <= 128, "indexer append host group limit");
+void native_qsa_indexer_append_groups(const float* raw, const int32_t* pos, int pos_stride,
+                                      const float* gamma, float epsilon, const QsaIndexerAppendGroups& groups,
+                                      const QsaShapes& shapes, const RopeScaling& scaling, void* stream);
 
 // engine-latency: the commit's append of the same window rows into several QSA layers in one launch.  Layer i reads
 // raw0 + i * raw_stride and its own gamma/buffers; with tail_src[i] set its tail is first restored from there (the

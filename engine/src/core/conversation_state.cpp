@@ -1,4 +1,5 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
@@ -10,6 +11,7 @@
 #include <cstdlib>
 
 #include <algorithm>
+#include <cmath>
 #include <array>
 #include <atomic>
 #include <cstring>
@@ -41,6 +43,16 @@ bool sync(std::string& error) {
     return false;
 }
 
+// Running-state copies use a private nonblocking stream. Drain the producing streams, materialize/reset on the
+// current device, and complete those operations before that stream can read or overwrite the state.
+bool prepare_deferred(const SessionState* from, const SessionState* to, std::string& error) {
+    if ((!from || !from->gdn_defer) && (!to || !to->gdn_defer)) return true;
+    if (!sync(error)) return false;
+    if (from) from->flush_gdn_deferred(nullptr);
+    if (to && !to->reset_gdn_deferred(nullptr)) return fail(error, "deferred GDN reset failed");
+    return sync(error);
+}
+
 bool copy(void* dst, const void* src, size_t bytes, std::string& error, bool queued = false) {
     if (!bytes) return true;
     if (!dst || !src) return fail(error, "missing running-state buffer");
@@ -50,6 +62,47 @@ bool copy(void* dst, const void* src, size_t bytes, std::string& error, bool que
     return false;
 }
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+// Host checkpoint image always has full FP32 S followed by FP32 convolution history.
+bool half_checkpoint(SessionState const& ss, const ModelGeometry& g, void* host, bool save, std::string& error) {
+    const size_t n = (size_t)g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    const size_t conv = (size_t)g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    float* tmp = nullptr;
+    if (cudaMalloc(&tmp, n * sizeof(float)) != cudaSuccess) return fail(error, "FP16 GDN staging allocation failed");
+    cudaError_t status = cudaSuccess;
+    float max_abs = 0.0f;
+    size_t nonfinite = 0;
+    const bool diagnostic = save && std::getenv("STRATA_GDN_F16_DIAG") && std::atoi(std::getenv("STRATA_GDN_F16_DIAG")) != 0;
+    for (int64_t i = 0; i < ss.gdn_alloc && status == cudaSuccess; ++i) {
+        float* row = ss.gdn_layer_ptr(g, (size_t)i);
+        float* conv_state = ss.gdn_conv_ptr(g, (size_t)i);
+        auto* image = static_cast<unsigned char*>(host) + (size_t)i * (n + conv) * sizeof(float);
+        if (save) {
+            strata::kernels::gdn_f16_to_f32(reinterpret_cast<uint16_t*>(row), tmp, n, nullptr);
+            status = cudaMemcpy(image, tmp, n * sizeof(float), cudaMemcpyDeviceToHost);
+            if (status == cudaSuccess) status = cudaMemcpy(image + n * sizeof(float), conv_state, conv * sizeof(float), cudaMemcpyDeviceToHost);
+            if (diagnostic && status == cudaSuccess) {
+                const float* values = reinterpret_cast<const float*>(image);
+                for (size_t j = 0; j < n; ++j) {
+                    if (!std::isfinite(values[j])) ++nonfinite;
+                    else max_abs = std::max(max_abs, std::fabs(values[j]));
+                }
+            }
+        } else {
+            status = cudaMemcpy(tmp, image, n * sizeof(float), cudaMemcpyHostToDevice);
+            if (status == cudaSuccess) {
+                strata::kernels::gdn_f32_to_f16(tmp, reinterpret_cast<uint16_t*>(row), n, nullptr);
+                status = cudaDeviceSynchronize();
+            }
+            if (status == cudaSuccess) status = cudaMemcpy(conv_state, image + n * sizeof(float), conv * sizeof(float), cudaMemcpyHostToDevice);
+        }
+    }
+    (void)cudaFree(tmp);
+    if (diagnostic && status == cudaSuccess) std::fprintf(stderr, "strata GDN FP16: max |S| = %.9g, nonfinite = %zu\n", max_abs, nonfinite);
+    if (status != cudaSuccess) { error = std::string("FP16 GDN checkpoint: ") + cudaGetErrorString(status); return false; }
+    return true;
+}
+#endif
 // The session's carve (#216): `qsa_states` keeps global ordinals and holds the owned ones
 // [qsa_ord0, qsa_ord0 + qsa_alloc); `gdn_state` holds `gdn_alloc` rows. A whole-model session owns every layer.
 size_t owned_qsa(const SessionState& ss) { return (size_t) std::max<int64_t>(ss.qsa_alloc, 0); }
@@ -317,6 +370,7 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
 #endif
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
+    if (!prepare_deferred(&ss, nullptr, error)) return false;
     const size_t layers = owned_qsa(ss);
     static const bool atr = std::getenv("STRATA_PARK_TRACE") != nullptr;
     const bool ready = c.gdn.size() == z.gdn;   // (a pooled checkpoint's pages are in; a fresh vector faults them all)
@@ -327,7 +381,7 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
     if (atr) std::fprintf(stderr, "strata parktrace: save vectors %s, resize %.2f ms, %ld faults, gdn %zu MB at %p (%s)\n", ready ? "ready" : "fresh",
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count(),
         conversation_trace::thread_minflt() - rf0, c.gdn.size() >> 20, (const void*) c.gdn.data(), conversation_trace::where(c.gdn.data()));
-    if (ckpt_async_on() && c.gdn.size() >= ((size_t) 1 << 20)) {
+    if (!ss.gdn_state_f16 && ckpt_async_on() && c.gdn.size() >= ((size_t) 1 << 20)) {
         CkptAsync& a = ckpt_async();
         // #6075: one owner from here to the launch.  The staging buffer, its pinned twin, the stream and the VRAM slots
         // are one set for the process, and a layer split saves its stages' parts on several threads: a save that resized
@@ -396,6 +450,12 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
             staged = true;
         }
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (ss.gdn_state_f16) {
+        c.dev_tag = 0;
+        if (!half_checkpoint(ss, g, c.gdn.data(), true, error)) return false;
+    } else
+#endif
     if (!staged && !copy(c.gdn.data(), ss.gdn_state, c.gdn.size(), error)) return false;
     const auto s0 = std::chrono::steady_clock::now();
     const bool ok = [&] {
@@ -439,8 +499,9 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     ConversationStateSizes z;
     if (!conversation_session_sizes(g, ss, z, error)) return false;
     if (!sync(error)) return false;   // the copies below no longer ride the legacy stream's implicit ordering
+    if (!prepare_deferred(nullptr, &ss, error)) return false;
     bool from_slot = false;
-    if (c.dev_tag != 0) {
+    if (!ss.gdn_state_f16 && c.dev_tag != 0) {
         // STRATA_CKPT_VRAM_SLOTS (#6075): looked up and read under the lock a save holds while it takes or refills a slot
         CkptAsync& a = ckpt_async();
         std::lock_guard<std::mutex> lk(a.mu);
@@ -454,6 +515,13 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
                 break;
             }
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (ss.gdn_state_f16) {
+        conversation_checkpoint_join(c.gdn.data());
+        if (!half_checkpoint(ss, g, const_cast<uint8_t*>(c.gdn.data()), false, error)) return false;
+        from_slot = true;
+    }
+#endif
     if (!from_slot) {
         conversation_checkpoint_join(c.gdn.data());
         if (!copy(ss.gdn_state, c.gdn.data(), c.gdn.size(), error)) return false;
@@ -487,9 +555,32 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
     if (zf.gdn != zt.gdn || zf.tail != zt.tail || zf.dead != zt.dead || zf.block_pos != zt.block_pos ||
         owned_qsa(from) != owned_qsa(to) || (from.ple_hist != nullptr) != (to.ple_hist != nullptr))
         return fail(error, "direct copy between differently carved sessions");
+    if (!prepare_deferred(&from, &to, error)) return false;
     auto acopy = [&](void* dst, const void* src, size_t bytes) { return copy(dst, src, bytes, error, queued); };
-    if (!acopy(to.gdn_state, from.gdn_state, zf.gdn) ||
-        !acopy(to.ple_hist, from.ple_hist, from.ple_hist ? zf.ple : 0)) return false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (zf.gdn && (from.gdn_state_f16 || to.gdn_state_f16)) {
+        if (from.gdn_state == to.gdn_state) return fail(error, "overlapping FP16 GDN copies");
+        const size_t n = (size_t)g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+        const size_t conv = (size_t)g.ssm_conv_channels * (g.ssm_d_conv - 1);
+        for (int64_t i = 0; i < from.gdn_alloc; ++i) {
+            const float* src = from.gdn_layer_ptr(g, (size_t)i);
+            float* dst = to.gdn_layer_ptr(g, (size_t)i);
+            if (from.gdn_state_f16 && to.gdn_state_f16) {
+                if (cudaMemcpy(dst, src, n * sizeof(uint16_t), cudaMemcpyDeviceToDevice) != cudaSuccess)
+                    return fail(error, "FP16 GDN direct copy failed");
+            } else if (from.gdn_state_f16) {
+                strata::kernels::gdn_f16_to_f32(reinterpret_cast<const uint16_t*>(src), dst, n, nullptr);
+            } else {
+                strata::kernels::gdn_f32_to_f16(src, reinterpret_cast<uint16_t*>(dst), n, nullptr);
+            }
+            if (cudaMemcpy(to.gdn_conv_ptr(g, (size_t)i), from.gdn_conv_ptr(g, (size_t)i), conv * sizeof(float), cudaMemcpyDeviceToDevice) != cudaSuccess)
+                return fail(error, "GDN convolution direct copy failed");
+        }
+        if (!sync(error)) return false;
+    } else
+#endif
+    if (!acopy(to.gdn_state, from.gdn_state, zf.gdn)) return false;
+    if (!acopy(to.ple_hist, from.ple_hist, from.ple_hist ? zf.ple : 0)) return false;
     for (size_t j = 0; j < owned_qsa(from); ++j) {
         const auto& a = owned(from, j);
         const auto& b = owned(to, j);

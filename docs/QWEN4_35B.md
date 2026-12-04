@@ -4,6 +4,9 @@ Qwen4-35B-A3B is the first public model on the `qwen4exp` architecture at the `q
 shape (`-DSTRATA_GEOMETRY=q4_lite`); the published GGUF needs three conversions first.  This page is the recipe that
 ran on 3x V100-PCIE-16GB (GPUs 1-3, 48 GiB total), CUDA 12.6, engine 0.1.73.
 
+For the CUDA wide-batch build and preset, see [Qwen4 fast defaults](QWEN4_FAST.md).
+The guide also covers one-card and replica serving configurations.
+
 ## 1. Build
 
 ```sh
@@ -318,7 +321,7 @@ pack's geometry outright - `NH_ != 32 || NKV_ != 8 || HD_ != 128 || rank_ != 256
 conservative check: the attention kernel is written for 8 K/V heads x 4 query heads (32 queries) and the ring log's
 activation row is 2560 bytes.  The Qwen4 pack is 16 heads / 2 K/V heads / hidden 2048.  Running it needs a second
 kernel instantiation (64 queries per K/V head, a 2048-byte log row), a port, not a flag.  So a Qwen4 config now
-reaches the engine with the right flags and fails there with the engine's own message until that port lands.
+reaches the engine with the right flags and fails there with the engine's own message until that port lands. (This fork implements the 16Q:2KV / `N=2048` Qwen4 DFlash2 path and causal block attention; see [QWEN4_FAST.md](QWEN4_FAST.md) and open upstream PR `#7810`.)
 
 **The vLLM Qwen4 notes that do not apply to Strata:** the draft K/V is already a fixed ring (`kRing` 2064 slots per
 layer, ~84 MB total, independent of the context; the "1520 MiB of draft head and buffers" in the old log is the

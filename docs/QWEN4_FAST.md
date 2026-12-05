@@ -201,6 +201,24 @@ Steady throughput prorates each request's generated tokens over `[t_ramp, t_drai
 | Fork (default zero-config) | 1× RTX 5090 | `b128`, `CONC=128`, `N=256` | `2,710.3` (`2,491.8–2,717.5`) | `3,017.9` (`2,816.3–3,032.6`) | `1` |
 | Fork 2-replica DP2 (`5090` + `3090+5080`, `--layer-split 24`) | 3 GPUs | `b256`, `CONC=256`, `N=512` | `3,043.0` (`2,938.1–3,129.6`) | `4,414.7` (`4,168.9–4,530.9`) | `1 / 4` |
 
+### Other single-GPU cards (`1× RTX 3090 24 GB` and `1× RTX 5080 16 GB`, `--max-context 1024`, `max_tokens=512`, `n=3`)
+
+On 24 GB and 16 GB cards, optimal batch size trades off slot memory against resident expert slots (`b32–b64` on 24 GB, `b16–b32` on 16 GB). On the 16 GB RTX 5080, roughly 46–53% of experts fit in VRAM and Strata's adaptive cache serves 93.8–96.0% of routed hits from VRAM while the remaining misses run on the 24-core host CPU.
+
+| Card & Configuration | Resident experts | Batch / Client load | E2E tok/s median (min–max) | Steady tok/s median (min–max) | Captures |
+| --- | --- | --- | ---: | ---: | ---: |
+| 1× RTX 3090 — Stock `0.2.27` default (`T=8`) | `10,240/10,240` (`100%`) | `b8`, `CONC=8`, `N=32` | `342.2` (`340.9–342.3`) | `343.1` (`342.3–343.2`) | `25` |
+| 1× RTX 3090 — Stock `0.2.27` opt-in (`T=16`) | `9,982/10,240` (`97.5%`) | `b16`, `CONC=16`, `N=48` | `361.2` (`358.8–361.7`) | `363.3` (`361.1–363.7`) | `139` |
+| 1× RTX 3090 — Fork (`STRATA_QWEN4_FAST=exact`) | `9,181/10,240` (`89.7%`) | `b32`, `CONC=32`, `N=96` | `564.0` (`555.5–564.4`) | `575.0` (`568.5–576.1`) | `4` |
+| 1× RTX 3090 — Fork (default zero-config, `b32`) | `9,597/10,240` (`93.7%`) | `b32`, `CONC=32`, `N=96` | `867.6` (`853.5–869.1`) | `883.3` (`873.2–884.9`) | `5` |
+| 1× RTX 3090 — Fork (default zero-config, `b48`) | `9,014/10,240` (`88.0%`) | `b48`, `CONC=48`, `N=96` | `853.4` (`823.2–853.9`) | `890.6` (`859.6–890.6`) | `5` |
+| 1× RTX 3090 — Fork (default zero-config, `b64`) | `8,431/10,240` (`82.3%`) | `b64`, `CONC=64`, `N=128` | `852.4` (`825.6–855.1`) | `900.2` (`876.6–902.8`) | `5` |
+| 1× RTX 5080 — Stock `0.2.27` default (`T=8`) | `5,456/10,240` (`53.3%`) | `b8`, `CONC=8`, `N=32` | `366.3` (`364.3–371.3`) | `367.5` (`363.0–373.1`) | `25` |
+| 1× RTX 5080 — Stock `0.2.27` opt-in (`T=16`) | `5,057/10,240` (`49.4%`) | `b16`, `CONC=16`, `N=48` | `401.6` (`392.7–402.4`) | `403.9` (`396.9–404.1`) | `49` |
+| 1× RTX 5080 — Fork (`STRATA_QWEN4_FAST=exact`, `b16`) | `5,054/10,240` (`49.4%`) | `b16`, `CONC=16`, `N=48` | `569.7` (`568.7–579.7`) | `575.3` (`574.2–585.0`) | `5` |
+| 1× RTX 5080 — Fork (default zero-config, `b16`) | `5,257/10,240` (`51.3%`) | `b16`, `CONC=16`, `N=48` | `638.9` (`630.4–642.2`) | `642.9` (`642.9–646.6`) | `5` |
+| 1× RTX 5080 — Fork (default zero-config, `b32`) | `4,674/10,240` (`45.6%`) | `b32`, `CONC=32`, `N=96` | `743.7` (`729.7–745.5`) | `754.1` (`747.1–760.5`) | `5` |
+
 ### Solo 1M-context interactive (`1× RTX 5090`, `--max-context 1048576 --kv int8 --kv-resident 20480`, `n=3`)
 
 | Configuration | Code `think=off` tok/s | Code `think=high` tok/s | 122K TTFT (s) | 122K decode tok/s | 122K needle pass |

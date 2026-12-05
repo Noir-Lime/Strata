@@ -25,6 +25,12 @@
 
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
+> **Qwen4-35B-A3B performance fork (`qwen4-fast`, based on [Niko1221/Strata](https://github.com/Niko1221/Strata) 0.2.27):**
+> Adds a wide `T=128` batch verifier and zero-config CUDA optimizations for Qwen4-35B-A3B (`2,710 tok/s` e2e / `3,018 tok/s` steady on 1× RTX 5090 — `3.91×` / `4.35×` vs stock `T=16`, `4.12×` / `4.58×` vs stock default `T=8`; `582–643 tok/s` solo 1M-context with DFlash2 Q8). All optimizations are also submitted upstream as standalone PRs.
+>
+> - **Prebuilt Linux CUDA 13 binary (`sm_80/86/89/120`, bundled CUDA runtime):** [Latest release](https://github.com/Noir-Lime/Strata/releases/latest)
+> - **Quick start, model preparation, configs & verified benchmarks:** [docs/QWEN4_FAST.md](docs/QWEN4_FAST.md)
+
 ## Models
 
 We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.

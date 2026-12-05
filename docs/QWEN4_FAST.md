@@ -2,13 +2,68 @@
 
 This fork adds a wider batch verifier (up to 128 rows) and CUDA paths for the `q4_lite` shape on top of Strata 0.2.27. Stock Strata 0.2.27 supports `-DSTRATA_WINDOW_MAX_T=auto|8|12|16`, with CUDA `auto` defaulting to 8 rows. The examples below need a compatible trunk GGUF, expert pack, PLE table and expert profile. See [Qwen4-35B-A3B](QWEN4_35B.md) and [NVFP4](NVFP4.md) for model preparation. Replace every `/path/to/` value with your own file or directory.
 
-## Build
+## Download and run (Linux x86_64 CUDA 13)
+
+Prebuilt Linux x86_64 binaries (`strata` and `strata-vision`, compiled with `STRATA_PORTABLE=ON`, `STRATA_WINDOW_MAX_T=128`, `STRATA_NATIVE_EXPERTS=ON`, `STRATA_Q6K_EXPERTS=ON`, and cubins for `sm_80`, `sm_86`, `sm_89`, `sm_120` + `compute_120` PTX) are published under [GitHub Releases](https://github.com/Noir-Lime/Strata/releases/latest).
+
+**Requirements:** Linux x86_64 (glibc 2.39+ / Ubuntu 24.04 or equivalent), NVIDIA driver `>= 580`, Python 3.10+, and an Ampere/Ada/Blackwell GPU (`sm_80` / `sm_86` / `sm_89` / `sm_120`). The tarball bundles the CUDA 13 runtime libraries (`libcudart`, `libcublas`, `libcublasLt`) next to the binaries with `$ORIGIN` RPATH, so no system CUDA Toolkit installation is required.
+
+```sh
+curl -fsSLO https://github.com/Noir-Lime/Strata/releases/download/v0.2.27-qwen4-fast/strata-qwen4-fast-v0.2.27-linux-x86_64-cuda13.tar.gz
+curl -fsSLO https://github.com/Noir-Lime/Strata/releases/download/v0.2.27-qwen4-fast/SHA256SUMS.txt
+sha256sum -c SHA256SUMS.txt
+tar -xzf strata-qwen4-fast-v0.2.27-linux-x86_64-cuda13.tar.gz
+cd strata-qwen4-fast-v0.2.27-linux-x86_64-cuda13
+
+python3 -m venv .venv
+.venv/bin/pip install -r terminal/requirements.txt
+./bin/strata --help
+```
+
+Edit one of the bundled configs in `examples/` (`qwen4-solo-1m-df2.json`, `qwen4-batch-b128.json`, or `qwen4-dp2-3gpu.json`) with your local model paths, then start the OpenAI + Anthropic compatible server:
+
+```sh
+.venv/bin/python terminal/serve/server.py --engine strata --config examples/qwen4-solo-1m-df2.json --port 8080
+```
+
+## Model preparation
+
+Prepare a compatible Qwen4-35B-A3B trunk GGUF, expert pack, PLE shard, and uniform expert profile (40 layers × 256 experts):
+
+**Option A — NVFP4 (recommended on RTX 50 / 40 / 30 cards, 16.9 GiB experts):**
+
+`nvfp4_convert.py` additionally needs `torch`, `safetensors`, and `transformers` (`.venv/bin/pip install torch safetensors transformers`).
+
+```sh
+# 1. Convert a ModelOpt NVFP4 checkpoint (e.g. RadixArk/Qwen4-35B-A3B-NVFP4) and pack its experts
+.venv/bin/python terminal/tools/nvfp4_convert.py --model /path/to/Qwen4-35B-A3B-NVFP4 --outfile qwen4-nvfp4-trunk40.gguf
+.venv/bin/python terminal/tools/iq_pack.py --gguf qwen4-nvfp4-trunk40.gguf --out pack-nvfp4 --compat-bf16
+
+# 2. Generate the 40x256 uniform expert profile
+.venv/bin/python terminal/tools/make_profile.py --no-base --n-layer 40 --n-expert 256 --out expert-profile-40x256.bin
+
+# 3. Optional: pack DFlash2 Q8 drafter (e.g. RadixArk/Qwen4-35B-A3B-Dflash2) for fast solo 1M-ctx decode
+.venv/bin/python terminal/tools/dflash2_pack.py /path/to/Qwen4-35B-A3B-Dflash2/model.safetensors /path/to/Qwen4-35B-A3B-Dflash2/config.json df2-qwen4-q8.pack
+```
+
+The `--ple-gguf` flag takes the shard-2 PLE file (for example `Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf` from Unsloth).
+
+**Option B — Unsloth K-quant GGUF (e.g. `UD-Q4_K_XL`):**
+
+```sh
+.venv/bin/python terminal/tools/qwen4_split_gguf.py --gguf /path/to/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --out q4kxl-trunk40.gguf
+.venv/bin/python terminal/tools/iq_pack.py --gguf q4kxl-trunk40.gguf --out pack-q4kxl --compat-bf16
+.venv/bin/python terminal/tools/make_profile.py --no-base --n-layer 40 --n-expert 256 --out expert-profile-40x256.bin
+```
+
+## Build from source
 
 ```sh
 cmake -S engine -B build-q4lite -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DSTRATA_ENABLE_CUDA=ON -DSTRATA_NATIVE_EXPERTS=ON \
+  -DSTRATA_ENABLE_CUDA=ON -DSTRATA_PORTABLE=ON \
+  -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_Q6K_EXPERTS=ON \
   -DSTRATA_GEOMETRY=q4_lite -DSTRATA_WINDOW_MAX_T=128 \
-  '-DCMAKE_CUDA_ARCHITECTURES=86;120'
+  '-DCMAKE_CUDA_ARCHITECTURES=80;86;89;120'
 cmake --build build-q4lite --target strata -j
 ```
 
